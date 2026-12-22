@@ -1624,19 +1624,27 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
     kv_cache_clear();   // the prompt path writes the host rows without the cache: start it empty
-    // FNX_PF_FAST_ROWS (default 0: off): a short prompt (<= this many tokens, no images, no draft layer) goes through the
-    // decode windows (verify + commit, up to MAXT rows each) instead of the batched prompt path. With an ExpertCache the
-    // prompt path stages whole layers' RAM experts (or reads them in place), while the window path plans and copies only
-    // the experts the rows pick: on a single card with most experts in RAM that turns a short prompt's seconds into a
-    // few windows. The window path's state is the decode path's (K/V, recurrent, PLE histories), so later windows and
-    // the conversation cache see exactly what a prompt read would leave.
+    // FNX_PF_FAST_ROWS (default 0: off): a short prompt (<= this many tokens, no images) goes through the decode windows
+    // (verify + commit, up to MAXT rows each) instead of the batched prompt path. With an ExpertCache the prompt path
+    // stages whole layers' RAM experts (or reads them in place), while the window path plans and copies only the experts
+    // the rows pick: on a single card with most experts in RAM that turns a short prompt's seconds into a few windows.
+    // With a draft layer each window also feeds the draft layer's own K/V rows (the window's residual rows paired with
+    // the tokens after them, as the prompt path's prefill_draft does), so the draft state matches a prompt read's. The
+    // window path's state is the decode path's (K/V, recurrent, PLE histories), so later windows and the conversation
+    // cache see exactly what a prompt read would leave.
     static const long long fast_rows = env_int("FNX_PF_FAST_ROWS", 0);
-    if (fast_rows > 0 && !tokens.empty() && (long long) tokens.size() <= fast_rows && !mtp_ && !df2_ &&
+    if (fast_rows > 0 && !tokens.empty() && (long long) tokens.size() <= fast_rows && !df2_ &&
         lanes_[(size_t) cur_].images.empty()) {
         for (size_t i = 0; i < tokens.size(); i += MAXT) {
             const size_t n = std::min((size_t) MAXT, tokens.size() - i);
             const std::vector<int> seg(tokens.begin() + (long) i, tokens.begin() + (long) (i + n));
             verify(seg);
+            if (mtp_) {   // the draft layer over these positions: its source is the window's residual rows
+                std::vector<int> next((size_t) n);
+                for (size_t t = 0; t + 1 < n; ++t) next[t] = seg[t + 1];
+                next[n - 1] = i + n < tokens.size() ? tokens[i + n] : after;
+                draft((int) n, true, 0, next, pos_, nullptr, false);
+            }
             commit((int) n);
             if (on_prefill_chunk) on_prefill_chunk((int) (i + n));
         }

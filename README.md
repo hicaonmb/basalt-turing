@@ -24,8 +24,9 @@ Qwen3.8-Flash-Next runs on one card with 22 GB of VRAM. It is a separate executa
   `HMMA` token-tile skipping), a CPU share that computes missed experts on the host from page-locked copies while the
   decode graph runs, prefill stages that lend the arena's coldest slots (re-sized at each pass), and a streaming K/V
   mode with a VRAM prefill stage and a 4-position decode block cache for a 262,144-token context. Measured on one
-  RTX 2080 Ti 22 GB with the IQ3_S set: decode 56.7 / 56.6 tok/s (zh / en) with MTP `spec 8`, prefill 1,326 tok/s
-  at 28K tokens and 1,316 tok/s at 255K tokens, quality gate 10/10. Details, flags and data:
+  RTX 2080 Ti 22 GB with the IQ3_S set: decode 56.7 / 56.6 tok/s (zh / en) with MTP `spec 8`, short-prompt first
+  tokens 0.8-1.2 s, prefill 1,435 tok/s at 6K tokens, 1,326 tok/s at 28K tokens and 1,316 tok/s at 255K tokens,
+  quality gate 10/10. Details, flags and data:
   [Flash-Next on one Turing card](docs/models/qwen38-flash-next-sm75.md).
 - **Engine:** the Qwen4 topology is split across both cards on every layer: query/attention heads, GDN heads,
   routed and shared expert widths, and the output vocabulary. The hyper-connections, router and embeddings are

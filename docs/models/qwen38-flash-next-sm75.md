@@ -48,8 +48,10 @@ The config sets `native` to the GGUF file (or a directory of shards), `mtp` to t
   accumulation, the tensor-core GDN scan and the int8 prompt attention are on by default for Flash-Next on `sm_75`
   (`FNX_PF_F16ACC=0`, `FNX_PFX_GDN_TC=0`, `FNX_PFX_ATTN_I8=0` turn each off).
 - **Short-prompt fast path (`FNX_PF_FAST_ROWS=256`):** a plain-text prompt of at most 256 tokens runs through decode
-  windows instead of the batched prompt path, moving only the experts it routes to. A 40-token prompt's first token
-  drops from 4.54 s to 1.12 s; output is identical to the prompt path.
+  windows instead of the batched prompt path, moving only the experts it routes to. With a draft layer each window
+  also feeds the draft layer's own K/V rows from the window's residual rows and the tokens after them, so the draft
+  state matches a prompt read's. Short-prompt first tokens drop from 5.0-7.6 s to 0.8-1.2 s with MTP drafting on, and
+  the output is identical to the prompt path.
 - **sm_75 MoE kernels:** `k_moe_down_q4_0_8l` (8 lanes a row for 512-wide Q4_0 down experts), a shared-memory
   `k_moe_down_640_sm` for the 640-wide Q4_0/IQ4_NL down experts, and fast gate/up paths for IQ3_S, IQ3_XXS and IQ2_S
   (`Iq3W`/`Iq2W`: the codebook is staged in shared memory once per block, signs are applied with SWAR masks, and each
@@ -65,8 +67,9 @@ The config sets `native` to the GGUF file (or a directory of shards), `mtp` to t
   arena's coldest slots (or its last slots when not streaming) and are lent to the prompt pass, so decode keeps their
   VRAM the rest of the time. `pf_stage_bytes` sizes the stages from each layer's exact RAM-expert bytes and the
   borrowed slot count with a fixed-point iteration; `pf_stage_reborrow` recomputes both at every staged pass from the
-  cache's current placement. `FNX_PF_STAGE_MIB` (default 800) caps each stage; 1300 removes the remaining in-place
-  layer reads on a 22 GB card. `FNX_PF_STAGE_DEBUG=1` prints the per-layer sizing.
+  cache's current placement. `FNX_PF_STAGE_MIB` (1300 on a 22 GB card; the stages cap at the largest layer's RAM
+  experts, 955 MiB each for this set) removes the remaining in-place layer reads. `FNX_PF_STAGE_DEBUG=1` prints the
+  per-layer sizing.
 - **KV streaming (`FNX_KV_STREAM=1`, default 0, one card, int8 K/V):** the K/V rows live in each lane's page-locked,
   mapped host memory (13 slots × K and V regions, 544 bytes per position for int8) and the pool pages hold only the
   pooled QSA keys (159,744 bytes a page). A long prompt copies the host prefix into a one-layer VRAM stage before each
@@ -86,6 +89,9 @@ and expert placement from the route profile. Decode is the engine's reported thr
 | --- | --- | ---: | ---: |
 | 8K context, MTP `spec 8`, short prompts | Decode zh / en | 40.4 / 28.9 tok/s | **56.7 / 56.6 tok/s** |
 | 8K context, MTP `spec 8`, short prompts | Decode zh / en (second run) | 40.5 / 29.0 tok/s | **53.0 / 57.9 tok/s** |
+| 8K context, MTP `spec 8`, 40-67-token prompts | First token | 5.0-7.6 s | **0.8-1.2 s** |
+| 8K context, 3,055-token prompt | Prefill | 487 tok/s (6.2 s) | **797 tok/s (3.8 s)** |
+| 8K context, 6,175-token prompt | Prefill | 686 tok/s (9.0 s) | **1,435 tok/s (4.3 s)** |
 | 8K context, 28,536-token prompt | Prefill | 706 tok/s (40.4 s) | **1,326 tok/s (21.5 s)** |
 | 256K streaming, 254,636-token prompt | Prefill | 645 tok/s (396.1 s) | **1,316 tok/s (193.5 s)** |
 | 256K streaming, after prefill | First decode rounds | 36.0 tok/s (60.2 ms/round) | 35.4 tok/s (61.3 ms/round) |
@@ -93,6 +99,9 @@ and expert placement from the route profile. Decode is the engine's reported thr
 
 - The 8K decode steps are cumulative: CPU share and MTP planner 46.4 / 50.4 tok/s, then the basic-round kernels
   (`k_cpu_merge`, IQ2_S gate|up, `k_moe_down_640_sm`) 54.3-55.6 / 57.2-58.1 tok/s.
+- Prefill numbers use `FNX_PF_STAGE_MIB=1300` and the short-prompt fast path; 3,055 and 6,175 tokens read in 3.6 s
+  and 4.0 s passes (40,375 MiB of experts copied in, 0 MiB read in place), and the 40-67-token prompts go through
+  decode windows at 0.78-1.15 s first token.
 - Streaming prefill: 28,536 tokens read in 21.5 s (1,326 tok/s) and 254,636 tokens in 193.5 s (1,316 tok/s), with zero
   in-place layer reads (`FNX_PF_STAGE_MIB=1300`, slots 2351, stages borrow 1,026 slots). A 47,264-token needle prompt
   reads in 34.8 s (1,358 tok/s) and answers correctly.

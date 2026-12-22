@@ -655,6 +655,7 @@ __global__ void __launch_bounds__(256, 4) k_qsa_build_union(
     if (tid == 0) u_counts[g] = s_out_base;
 }
 
+#if AI_G == 8   // Q4LITE geometry (8 query heads per KV head); Flash-Next (AI_G=12) uses k_pf_attn_i8
 __global__ void __launch_bounds__(128, 1) k_pf_attn_union_hmma(
     const float* __restrict__ qg, const __half* __restrict__ kc, const __half* __restrict__ vc,
     KvPages g, const int* __restrict__ u_cells, const uint8_t* __restrict__ u_masks,
@@ -935,6 +936,7 @@ __global__ void __launch_bounds__(128, 1) k_pf_attn_union_hmma(
         }
     }
 }
+#endif   // AI_G == 8
 #endif
 
 }  // namespace

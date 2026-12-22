@@ -133,9 +133,11 @@ void check_cards() {
 #if FNX_HOSTRING
         (void) skip_bar1;   // no card writes into another: the identity-domain and BAR1 requirements do not apply
 #else
-        const std::string bdf = card_bdf(dev), dir = "/sys/bus/pci/devices/" + bdf;
-        require_identity_iommu(dev, dir);
-        if (!skip_bar1) check_bar1(dev, bdf, dir, prop);
+        if (NCARD > 1) {    // single card: nothing writes into another card's memory, so neither the IOMMU nor BAR1 matters
+            const std::string bdf = card_bdf(dev), dir = "/sys/bus/pci/devices/" + bdf;
+            require_identity_iommu(dev, dir);
+            if (!skip_bar1) check_bar1(dev, bdf, dir, prop);
+        }
 #endif
     }
 #if FNX_HIP
@@ -1722,7 +1724,7 @@ void card_fields(CardW& c, F f) {
 // the q4_lite holder: its own binary and its own converter tool are built from this geometry together, so the image size follows it
 static_assert(sizeof(CardW) % 8 == 0, "q4_lite CardW: the holder image must stay pointer aligned");
 #elif !FNX_27B   // the 27B has no holder (plain loads only)
-static_assert(sizeof(CardW) == 896, "CardW changed: put what load_card stores in card_fields, then update this size");
+static_assert(sizeof(CardW) == 1024, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

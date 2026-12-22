@@ -30,7 +30,8 @@ PASS_VALUE = frozenset({"--native", "--mtp", "--draft", "--draft-model", "--draf
 
 
 def gpu_plan(args: list[str]) -> dict:
-    devices = "0,1"
+    ncard = int(os.environ.get("BASALT_TP2_NCARD", "2") or "2")
+    devices = "0" if ncard == 1 else "0,1"
     for i, arg in enumerate(args):
         if arg == "--gpu" and i + 1 < len(args):
             devices = args[i + 1]

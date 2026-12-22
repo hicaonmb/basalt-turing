@@ -160,6 +160,13 @@ static_assert(KVP_BLOCKS % NCARD == 0, "a page holds whole rounds of the cards")
 constexpr float RING_MAX = 65504.0f;   // fp16's largest finite value: past it a sum between cards is out of range
 constexpr int KV8_GROUP = 32;
 bool kv_q8();
+// FNX_KV_STREAM=1 (single card, int8 K/V): the K/V rows live in page-locked host memory (linear by position, per lane),
+// streamed over PCIe by the attention kernels; the pool pages hold only the pooled QSA keys (f16, small)
+bool kv_stream();
+// bytes per position in one K or V region of the host layout (int8: NKVH*HD codes + an f16 scale per KV8_GROUP)
+inline size_t kv_stream_pos_stride(bool q8) {
+    return q8 ? (size_t) NKVH * HD + (size_t) NKVH * HD / KV8_GROUP * sizeof(uint16_t) : (size_t) NKVH * HD * sizeof(uint16_t);
+}
 __host__ __device__ inline int kvp_rows(int) { return KVP_BLOCKS / NCARD * 4; }
 // halves of one layer's K (or V) rows in a page, with their scales when int8
 inline size_t kvp_rows_halves(int card, bool q8) {
@@ -167,7 +174,10 @@ inline size_t kvp_rows_halves(int card, bool q8) {
               : (size_t) kvp_rows(card) * NKVH * HD;
 }
 inline size_t kvp_slot(int card, bool q8) { return 2 * kvp_rows_halves(card, q8) + (size_t) KVP_BLOCKS * 128; }   // halves
-inline size_t kvp_page(int card, bool q8) { return KVP_SLOTS * kvp_slot(card, q8); }                            // halves
+// streaming: a page holds only the slots' pooled keys (KVP_SLOTS x KVP_BLOCKS x 128 halves)
+inline size_t kvp_page(int card, bool q8) {
+    return kv_stream() ? (size_t) KVP_SLOTS * KVP_BLOCKS * 128 : KVP_SLOTS * kvp_slot(card, q8);
+}
 inline size_t kvp_slot(int card) { return kvp_slot(card, kv_q8()); }
 inline size_t kvp_page(int card) { return kvp_page(card, kv_q8()); }
 struct KvPages {
@@ -175,28 +185,86 @@ struct KvPages {
     size_t page = 0;           // halves per page (kvp_page of the card)
     int rows = 0;              // local rows per page (kvp_rows of the card)
     int q8 = 0;                // the rows are int8 (kv_q8)
+    // FNX_KV_STREAM: the K/V rows are in host memory, one K region and one V region per layer slot (each
+    // max_ctx positions of pos_stride bytes: the row then its scales), the pool pages only the pooled QSA keys
+    int stream = 0;
+    size_t pos_stride = 0;     // bytes per position in a K (or V) region
+    size_t v_off = 0;          // bytes from a slot's K base to its V base
+    size_t slot_stride = 0;    // bytes per layer slot
+    // FNX_KV_STREAM decode block cache (single lane): a resident block's rows are read from the cache instead of the host
+    int cached = 0;            // this call reads/writes through the cache
+    const int* cmap = nullptr; // device: [max_blocks] block -> cache slot, or -1
+    char* ck = nullptr;        // this layer's cache K region (slots x 4 x pos_stride bytes)
+    char* cv = nullptr;        // this layer's cache V region
 };
+// FNX_KV_STREAM decode block cache: per layer slot, a VRAM cache of 4-position K/V blocks with its residency map
+// (block -> slot, -1 absent), clock eviction state and miss list; kv_cache_resolve() makes a window's attended blocks
+// resident before the attention kernel reads them, kv_cache_reset() empties the cache
+constexpr int KV_CACHE_RT = 1024;   // threads of the resolve block (the cache needs at least this many slots)
+struct KvBlockCache {
+    int* map = nullptr;          // [KVP_SLOTS][max_blocks]: block -> cache slot, or -1
+    int* slot_block = nullptr;   // [KVP_SLOTS][slots]: slot -> block, or -1
+    int* slot_stamp = nullptr;   // [KVP_SLOTS][slots]: the resolve epoch that last used the slot
+    int* slot_ref = nullptr;     // [KVP_SLOTS][slots]: clock reference bit
+    int* ctl = nullptr;          // [KVP_SLOTS][16]: epoch, hand, placed misses, overflow, counters
+    int* miss_block = nullptr;   // [KVP_SLOTS][slots]
+    int* miss_slot = nullptr;    // [KVP_SLOTS][slots]
+    char* kv = nullptr;          // [KVP_SLOTS][K region, then V region][slots][4 * pos_stride bytes]
+    int max_blocks = 0;          // max_ctx / 4, rounded up
+    int slots = 0;               // cache blocks per layer slot (0: off)
+    size_t block_bytes = 0;      // 4 * pos_stride
+};
+void kv_cache_reset(const KvBlockCache& c, void* st);
+// make the blocks a single-lane window's rows (cells / n_cells, positions from *pos0) will read resident in layer slot
+// `slot`, copying misses from the lane's host K/V rows (host_k / host_v: this layer's bases)
+void kv_cache_resolve(const KvBlockCache& c, int slot, const char* host_k, const char* host_v, const int* cells,
+                      const int* n_cells, const int* pos0, int T, void* st);
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ __forceinline__ size_t kvp_row(const KvPages& g, int r) {
+    if (g.stream) return (size_t) r * (g.pos_stride / 2);   // halves from the layer's K (or V) base
     return (size_t) g.pt[r / g.rows] * g.page + (size_t) (r % g.rows) * NKVH * HD;
 }
 // int8 rows: local row r's first byte from the layer's K (or V) pointer, and its first scale (halves from the
-// pointer); a row's scales follow the layer's rows in the page
+// pointer); a row's scales follow the layer's rows in the page (streaming: its record's codes, then its scales)
 __device__ __forceinline__ size_t kvq_row(const KvPages& g, int r) {
+    if (g.stream) return (size_t) r * g.pos_stride;
     return (size_t) g.pt[r / g.rows] * g.page * 2 + (size_t) (r % g.rows) * NKVH * HD;
 }
 __device__ __forceinline__ size_t kvq_scale(const KvPages& g, int r) {
+    if (g.stream) return ((size_t) r * g.pos_stride + (size_t) NKVH * HD) / 2;
     return (size_t) g.pt[r / g.rows] * g.page + (size_t) g.rows * NKVH * HD / 2 + (size_t) (r % g.rows) * NKVH * HD / KV8_GROUP;
+}
+// decode block cache: where row r is read from - the cache slot's row when its block is resident, else the host rows.
+// row (bytes) and scale (halves) are the offsets from the chosen bases, the same layout as kvq_row / kvq_scale
+__device__ __forceinline__ void kvq_loc(const KvPages& g, const void* kc, const void* vc, int r, const void*& kb,
+                                        const void*& vb, size_t& row, size_t& scale) {
+    if (g.cached && g.cmap) {
+        const int sl = g.cmap[r >> 2];
+        if (sl >= 0) {
+            const size_t off = (size_t) sl * (4 * g.pos_stride) + (size_t) (r & 3) * g.pos_stride;
+            kb = g.ck;
+            vb = g.cv;
+            row = off;
+            scale = (off + (size_t) NKVH * HD) / 2;
+            return;
+        }
+    }
+    kb = kc;
+    vb = vc;
+    row = kvq_row(g, r);
+    scale = kvq_scale(g, r);
 }
 __device__ __forceinline__ size_t kvp_block(const KvPages& g, int b) {
     return (size_t) g.pt[b / KVP_BLOCKS] * g.page + (size_t) (b % KVP_BLOCKS) * 128;
 }
 #endif
 // a batched window's rows, each from a lane of its own: device arrays of a row's lane's ctl (its first word is the
-// row's position) and page table. Empty (pos null): the rows are one sequence's, at *pos0 + t, on the KvPages' table
+// row's position) and page table. Empty (pos null): the rows are one sequence's, at *pos0 + t, on the KvPages' table.
+// hkv (streaming): each row's lane's host K/V buffer base (the kernel adds its layer's slot offset)
 struct LaneRows {
     const int* const* pos = nullptr;
     const int* const* pt = nullptr;
+    const void* const* hkv = nullptr;
 };
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ __forceinline__ int row_pos(const LaneRows& lr, const int* pos0, int t) { return lr.pos ? *lr.pos[t] : *pos0 + t; }
@@ -253,7 +321,7 @@ void attn(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages
 // attn in two parts, for a window of several sequences: attn_part_lanes the partials of its T rows, each at its lane's
 // position on its lane's pages (lr; cells / n_cells and qg indexed by the row), attn_finish the merge across the cards
 void attn_part_lanes(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const LaneRows& lr, int T, float* scratch,
-                     void* st, const int* cells, const int* n_cells, int card);
+                     void* st, const int* cells, const int* n_cells, int card, int slot = 0);
 void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned* tag, int call, int T, float* scratch, void* st);
 // the indexer's projection alone (qsa with wq set does it first)
 void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, int T, void* st);
@@ -294,9 +362,11 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
 // in a slot take one, CLOCK, the layer's tables updated) and writes list (1 + MAXT * TOPK ints: how many took a slot,
 // then their ids) for moe_cache's copy.
 // sh_gu (rows sh_rows < 4096): the shared expert's gate|up over the q8_1 rows sh_y into sh_out, in the same launch
+struct CpuCtl;
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
-                  int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr);
+                  int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, unsigned char* miss = nullptr,
+                  CpuCtl* ctl = nullptr, int cpu_pct = 0);
 // gu rows of 2*ffs: [gate | up] (A: per-expert stacked rows, stride sa). sh_down (Q4_K experts only): the shared
 // expert's swiglu of sh_gu ([T][2 * sh_ffs]) and down (N rows) into sh_out (row stride N), in the same launch
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
@@ -318,10 +388,18 @@ void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache&
                const int* njobs = nullptr);
 // pool p's listed experts (list: device, its count then the experts' ids, each with its slot in ec.slot_of already) from
 // their host copies into their slots, one kernel: the arena's fill
-void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
+void cache_copy(const ExpertCache& ec, int p, const int* list, void* st, int blocks = 640);
+// FNX_DEC_SPLIT: the window's jobs split into the hit and miss lists (miss[j] = 1 for a job whose expert missed), with counts
+void split_jobs(const Job* gu, const Job* dn, const int* njobs, const unsigned char* miss, Job* gu_h, Job* dn_h, int* nj_h, Job* gu_m,
+                Job* dn_m, int* nj_m, void* st);
+// FNX_CPU_SHARE (cpu_ctl.hpp, cpu_share.cpp): the MoE input rows copied into the control block for the host's CPU
+// experts, and the merge that waits for a layer's CPU rows and writes them into part (the pair rows the host computed)
+void cpu_act_copy(const float* x, float* dst_dev, int n, void* st);
+void cpu_merge(float* part, CpuCtl* ctl, int layer, int P, int N, unsigned* err, void* st);
 // FNX_ARENA: the arena pool's first `to` slots lent where `from` were (from < to: slots [from, to) lent, their experts
 // pointed back at RAM; from > to: slots [to, from) given back empty); the pool's lent count and hand follow
 void arena_slots(const ExpertCache& ec, int from, int to, void* st);
+void arena_tail(const ExpertCache& ec, int from, int to, void* st);
 // part rows of N from silu(gate) * up of the gu rows
 void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st);
 // T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as q8_1 rows of ffs (the shared expert)

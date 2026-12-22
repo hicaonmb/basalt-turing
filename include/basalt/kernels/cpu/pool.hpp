@@ -41,6 +41,9 @@ namespace basalt::kernels::cpu {
 /// single-token job's.
 struct ExpertJobMulti {
     const uint8_t* blob = nullptr;
+    /// The down projection's bytes when they are not inside `blob` at `fmt.down_off` (a store that keeps gate|up and
+    /// down in separate allocations); null: `blob + fmt.down_off`.
+    const uint8_t* down = nullptr;
     int nt = 0;
     const ActQ* act[MAXT] = {};
     float* out[MAXT] = {};

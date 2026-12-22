@@ -19,6 +19,9 @@ namespace fnx {
 #error "FNX_NCARD is unset: build through the Makefile (make FNX_NCARD=2, 3, 4, 6 or 8)"
 #endif
 constexpr int NCARD = FNX_NCARD;
+// Receive-slot count for the cross-card exchanges: NCARD - 1 on two cards or more, 1 on a single card where the
+// exchange code is bypassed but its arrays still have to be well-formed.
+constexpr int NCARD_M1 = NCARD > 1 ? NCARD - 1 : 1;
 // the model a build is for (make FNX_MODEL=27b: Qwen3.8-27B, dense, src/s27.*; the default: Flash-Next). Unset is a
 // build made outside the Makefile, as with FNX_NCARD
 #ifndef FNX_27B
@@ -71,7 +74,7 @@ constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = N / PLE_H
 
 namespace fnx {
 
-static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
+static_assert(ncard_ok(NCARD), "FNX_NCARD: 1, 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
 // the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
 // evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
 // buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
@@ -112,7 +115,7 @@ struct DW {
 // window's experts that are not in a slot take one of their pool's (CLOCK: the first slot not used since the pool's
 // hand last passed), copied in from RAM, and the layer's tables (LayerW gu_e.ep / down_e.ep: rows of ep_gu / ep_dn)
 // follow. All device memory; the same steps on every card.
-constexpr int EC_POOLS = 4;
+constexpr int EC_POOLS = 8;   // Flash-Next's IQ3_S set has 7 (gate|up, down) quant-type pairs; q4_lite 3
 struct ExpertCache {
     int n_slots = 0;                     // all pools'
     int n_pools = 0;

@@ -26,6 +26,8 @@ struct Refused : std::runtime_error {
 
 struct CardBuf;
 struct CardPool;
+struct CpuCtl;
+struct CpuShare;
 
 // FNX_BATCH_DRAFTS: what a batched window carries besides each lane's next token: nothing (0: one row a lane,
 // Engine::step), the lanes' n-gram lookup drafts (lookup), or those and the draft layer's chain, the draft layer then
@@ -393,6 +395,14 @@ private:
     // allocated once that is final (Engine::Engine, after the arena's sizing has placed any more of them in RAM)
     size_t pf_stage_bytes(int c) const;
     void prefill_stages();
+    // FNX_PF_STAGE_BORROW (default 1, single card): the prefill stages live in the arena pool's last slots, lent to
+    // them while a staged pass runs, so the decode cache keeps their VRAM the rest of the time
+    bool pf_stage_borrow_ = false;
+    int pf_stage_lo_ = -1, pf_stage_hi_ = -1;   // the arena pool's slot range the stages borrow
+    void prefill_stage_borrow_setup(int c, char* base, int n, size_t sb);
+    // the cache's expert placement changes between prompts (warm-up, decode windows): the stages' size and borrow range
+    // are recomputed from the slots as they are when a staged pass starts
+    void pf_stage_reborrow();
     // a pass: up to PF_PASS chunks, each layer over all of them before the next layer (with an ExpertCache the layer's
     // experts not in a slot are copied into VRAM once per pass); a chunk's rows are embedded in its pinned set already.
     // `between` runs on the host while the cards work
@@ -416,8 +426,18 @@ private:
     // pieces of a layer, for the main layers and the draft layer
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
+                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, int slot);
+    // FNX_KV_STREAM decode block cache: empty it (all cards; a lane switch, a parked state, the prompt path or a
+    // multi-lane window leaves it stale)
+    void kv_cache_clear();
     void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);
+    // FNX_CPU_SHARE (cpu_share.cpp): the missed experts computed on the CPU while a decode window's graph runs; a
+    // window's graph carries the control block's pointer when cpu_share_live() (the service loop runs for it)
+    CpuShare* cs_ = nullptr;          // the pool and its buffers (null: off)
+    CpuCtl* cs_dev_ = nullptr;        // the control block as the kernels see it
+    int cpu_pct_ = 0;                 // percent of a window's missed experts on the CPU
+    void cpu_share_init();
+    bool cpu_share_live() const;
 #if FNX_27B
     // the 27B's window (s27_engine.cu): the layers and head over T rows, one sequence's or a batched window's (lanes),
     // with the recurrent core each kind runs

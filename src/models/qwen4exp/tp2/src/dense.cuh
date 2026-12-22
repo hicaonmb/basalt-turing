@@ -59,9 +59,9 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
 #pragma unroll
             for (int r = 0; r < Q8S_R; ++r) {
 #if !FNX_HIP
-                w[r] = (!SEG && Q8S_R == 4) ? __ldcs(reinterpret_cast<const int4*>(wq(r) + c))
+                w[r] = (!SEG && (Q8S_R == 4 || (Q8S_R == 1 && rows >= 1024))) ? __ldcs(reinterpret_cast<const int4*>(wq(r) + c))
                                             : __ldg(reinterpret_cast<const int4*>(wq(r) + c));
-                const uint16_t dh = (!SEG && Q8S_R == 4) ? __ldcs(wd(r) + b) : __ldg(wd(r) + b);
+                const uint16_t dh = (!SEG && (Q8S_R == 4 || (Q8S_R == 1 && rows >= 1024))) ? __ldcs(wd(r) + b) : __ldg(wd(r) + b);
 #else
                 w[r] = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
                 const uint16_t dh = __ldg(wd(r) + b);
@@ -133,9 +133,9 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
         for (int r = 0; r < Q8S_R; ++r) {
             if (row0 + r >= rows) break;
 #if !FNX_HIP
-            const int4 w = (!SEG && Q8S_R == 4) ? __ldcs(reinterpret_cast<const int4*>(wq(r) + c))
+            const int4 w = (!SEG && (Q8S_R == 4 || (Q8S_R == 1 && rows >= 1024))) ? __ldcs(reinterpret_cast<const int4*>(wq(r) + c))
                                                 : __ldg(reinterpret_cast<const int4*>(wq(r) + c));
-            const uint16_t dh = (!SEG && Q8S_R == 4) ? __ldcs(wd(r) + b) : __ldg(wd(r) + b);
+            const uint16_t dh = (!SEG && (Q8S_R == 4 || (Q8S_R == 1 && rows >= 1024))) ? __ldcs(wd(r) + b) : __ldg(wd(r) + b);
 #else
             const int4 w = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
             const uint16_t dh = __ldg(wd(r) + b);

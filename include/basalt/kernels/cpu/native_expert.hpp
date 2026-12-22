@@ -85,5 +85,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1) (NVFP4: times s_down).
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
+/// The same when the down rows live in their own allocation (`down`, not at `blob + f.down_off`; no EXL3/STQ/tail).
+void native_down_rows_at(const NativeFmt& f, const uint8_t* down, const void* const* hq, int nt, float* const* out,
+                         int r0, int r1);
 
 }  // namespace basalt::kernels::cpu

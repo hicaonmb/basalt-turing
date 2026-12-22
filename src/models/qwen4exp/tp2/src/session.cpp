@@ -466,7 +466,14 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
-    constexpr double ROUND_MS = 7.0, DRAFT_ROW_MS = 1.0, DRAFT_CALL_MS = 0.55, DECAY = 0.97;
+    // FNX_DRAFT_ROUND_MS / FNX_DRAFT_ROW_MS / FNX_DRAFT_CALL_MS: the planner's cost model (a round's base cost, a verify
+    // row, a draft call). The q4lite defaults are the Q4 calibration above; Flash-Next on one card has a longer round
+    // (~19 ms), a verify row of ~4.5 ms (about ten more distinct experts, their copies and CPU work) and a ~1.5 ms draft
+    // call
+    static const double ROUND_MS = env_num("FNX_DRAFT_ROUND_MS", FNX_Q4LITE ? 7.0 : 19.0);
+    static const double DRAFT_ROW_MS = env_num("FNX_DRAFT_ROW_MS", FNX_Q4LITE ? 1.0 : 4.5);
+    static const double DRAFT_CALL_MS = env_num("FNX_DRAFT_CALL_MS", FNX_Q4LITE ? 0.55 : 1.5);
+    constexpr double DECAY = 0.97;
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
     auto chain_len = [&](double call_ms) {
         int best = K_;

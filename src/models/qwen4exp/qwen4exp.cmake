@@ -179,6 +179,8 @@ target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefil
 # sm_75 kernels and NVLink/CUDA P2P path): a separate executable because its kernels are compiled for sm_75 rather than
 # this build's Blackwell architecture.  Off by default; BASALT_TP2=ON builds bin/basalt-tp2.
 if(BASALT_TP2)
+  # The model geometry the TP2 engine is built for: 1 = Qwen4-35B-A3B (q4_lite, FNX_Q4LITE=1), 0 = Qwen3.8-Flash-Next (FNX_Q4LITE=0)
+  set(BASALT_TP2_Q4LITE "1" CACHE STRING "TP2 engine model: 1 = Qwen4-35B-A3B (q4_lite), 0 = Qwen3.8-Flash-Next")
   find_package(Threads REQUIRED)
   set(_tp2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4exp/tp2)
   set(_tp2_engine
@@ -209,9 +211,16 @@ if(BASALT_TP2)
     ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_convert_visit.cpp)
   target_include_directories(tp2_grammar PUBLIC ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/program/grammar)
   set_target_properties(tp2_grammar PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+  # FNX_CPU_SHARE: the host thread that computes the missed experts on the CPU (tp2/src/cpu_share.cpp) on top of the
+  # mainline CPU expert stack (kernels_cpu); C++20 like kernels_cpu (std::binary_semaphore in pool.hpp)
+  add_library(tp2_cpu_share STATIC ${_tp2}/src/cpu_share.cpp)
+  target_include_directories(tp2_cpu_share PRIVATE ${_tp2}/src ${CMAKE_SOURCE_DIR}/include ${CUDAToolkit_INCLUDE_DIRS})
+  target_compile_definitions(tp2_cpu_share PRIVATE FNX_NCARD=${BASALT_TP2_NCARD} FNX_ARCH=75 FNX_27B=0 FNX_Q4LITE=${BASALT_TP2_Q4LITE})
+  target_link_libraries(tp2_cpu_share PUBLIC kernels_cpu)
+  set_target_properties(tp2_cpu_share PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   add_executable(basalt-tp2 ${_tp2_engine} ${_tp2_parts})
   target_include_directories(basalt-tp2 PRIVATE ${_tp2}/src ${_tp2}/tools ${_tp2} ${CMAKE_SOURCE_DIR}/include ${CUDAToolkit_INCLUDE_DIRS})
-  target_compile_definitions(basalt-tp2 PRIVATE FNX_NCARD=2 FNX_ARCH=75 FNX_27B=0 FNX_Q4LITE=1 FNX_HOSTRING=0
+  target_compile_definitions(basalt-tp2 PRIVATE FNX_NCARD=${BASALT_TP2_NCARD} FNX_ARCH=75 FNX_27B=0 FNX_Q4LITE=${BASALT_TP2_Q4LITE} FNX_HOSTRING=0
                              FNX_PF_JOB=64 FNX_DF2=1 FNX_DIR="${_tp2}")
   target_compile_options(basalt-tp2 PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
@@ -219,6 +228,7 @@ if(BASALT_TP2)
     $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>)
   set_target_properties(basalt-tp2 PROPERTIES CUDA_ARCHITECTURES "75-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
                         CXX_STANDARD 17)
-  target_link_libraries(basalt-tp2 PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver CUDA::cudart Threads::Threads tp2_grammar)
+  target_link_libraries(basalt-tp2 PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver CUDA::cudart Threads::Threads tp2_grammar
+                        tp2_cpu_share)
   basalt_ship_to_bin(basalt-tp2)
 endif()

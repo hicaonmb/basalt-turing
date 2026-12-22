@@ -28,6 +28,14 @@ struct ExpertPool::Exl3PoolBuf {
 };
 
 namespace {
+// a job's down rows: its own allocation when it has one, else the blob's down slice
+inline const uint8_t* job_down(const ExpertJobMulti& j, const NativeFmt& f) {
+    return j.down ? j.down : j.blob + f.down_off;
+}
+// Q4_0 down rows (the store's repacked Q2_0 experts): the CPU stack's own AVX2 rows, the ggml table has no Q4_0
+inline bool q4_down_native(const NativeFmt& f) {
+    return f.d_type == kGgmlTypeQ4_0 && f.n_ff > 0 && f.n_ff % 32 == 0 && f.n_ff <= kActMaxWidth;
+}
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
@@ -456,7 +464,7 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     const int r1 = lo + part_row_tail(part + 1, pd, hi - lo, group_tail_);
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0)
-        help_until_ready(e, epoch, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row, (size_t) (r1 - r0) * jf.d_row);
+        help_until_ready(e, epoch, job_down(mjobs_[e], jf) + (size_t) r0 * jf.d_row, (size_t) (r1 - r0) * jf.d_row);
     native_down_range(e, r0, r1);
 }
 
@@ -520,7 +528,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
                 const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
                 if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-                    prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
+                    prefetch_until_ready(e, job_down(mjobs_[e], jf) + (size_t) r0 * jf.d_row,
                                          (size_t) (r1 - r0) * jf.d_row);
                     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
                 }
@@ -651,11 +659,17 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
+    if (q4_down_native(jf)) {
+        const ActQ* a2[MAXT];
+        for (int t = 0; t < j.nt; ++t) a2[t] = &sb.a2[t];
+        q4_0_gguf_rows_multi_avx2(job_down(j, jf), jf.d_row, (int) (jf.n_ff / 32), a2, j.nt, j.out, r0, r1);
+        return;
+    }
     if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
         const ActQ* a2[MAXT];
         for (int t = 0; t < j.nt; ++t) a2[t] = &sb.a2[t];
-        q2_rows_any(j.blob + jf.down_off, jf.d_row, (int) (jf.n_ff / 64), a2, j.nt, j.out, r0, r1);
+        q2_rows_any(job_down(j, jf), jf.d_row, (int) (jf.n_ff / 64), a2, j.nt, j.out, r0, r1);
         return;
     }
     if (exl3_supported(jf.d_type) || stq_pair_supported(jf.d_type)) {
@@ -670,7 +684,8 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     }
     const void* hq[MAXT];
     for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
-    native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
+    if (j.down) native_down_rows_at(jf, j.down, hq, j.nt, j.out, r0, r1);
+    else native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
 }
 
 void ExpertPool::native_quantize(int e) {
@@ -697,7 +712,8 @@ void ExpertPool::native_quantize(int e) {
         }
     }
     for (int t = 0; t < mjobs_[e].nt; ++t)
-        if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) act_quant_any(sb.ff[t], (int) jf.n_ff, sb.a2[t]);
+        if ((q2_native_kernels(jf.d_type) || q4_down_native(jf)) && jf.n_ff <= kActMaxWidth)
+            act_quant_any(sb.ff[t], (int) jf.n_ff, sb.a2[t]);
         else native_quant_h(jf, sb.ff[t], sb.hq[t]);
 }
 

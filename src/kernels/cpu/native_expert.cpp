@@ -251,7 +251,10 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     }
     const ggml_type_traits_cpu* tg = traits(gu_type);
     const ggml_type_traits_cpu* tu = traits(up_type);
-    const ggml_type_traits_cpu* td = traits(d_type);
+    // Q4_0 (a store whose Q2_0 down experts were repacked to Q4_0): this CPU stack's ggml dot products have no Q4_0;
+    // the pool's own Q4_0 rows serve it (q4_0_gguf_rows_multi_avx2, pool.cpp) against ActQ activations
+    const bool d_q4 = d_type == kGgmlTypeQ4_0 && traits(d_type) == nullptr;
+    const ggml_type_traits_cpu* td = d_q4 ? traits(GGML_TYPE_Q8_0) : traits(d_type);
     if (tg == nullptr || tg->vec_dot == nullptr || td == nullptr || td->vec_dot == nullptr || tu == nullptr ||
         tu->vec_dot == nullptr) {
         err = "native experts: no CPU dot product for type " +
@@ -286,8 +289,10 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     }
     // an MXFP8 down reads whole 128-value blocks: its rows end in zero columns past n_ff
     const int64_t n_ffk = d_type == GGML_TYPE_MXFP8 ? (n_ff + 127) / 128 * 128 : n_ff;
-    if (n_embd % ggml_blck_size((ggml_type) gu_type) || n_ffk % ggml_blck_size((ggml_type) d_type) ||
-        n_embd % ggml_blck_size(tg->vec_dot_type) || n_ffk % ggml_blck_size(td->vec_dot_type)) {
+    const int d_blck = d_q4 ? 32 : (int) ggml_blck_size((ggml_type) d_type);
+    const int da_blck = d_q4 ? 32 : (int) ggml_blck_size((ggml_type) td->vec_dot_type);
+    if (n_embd % ggml_blck_size((ggml_type) gu_type) || n_ffk % d_blck ||
+        n_embd % ggml_blck_size(tg->vec_dot_type) || n_ffk % da_blck) {
         err = "native experts: expert geometry is not whole blocks";
         return false;
     }
@@ -303,7 +308,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.up_type = up_type;
     f.gu_row = ggml_row_size((ggml_type) gu_type, n_embd);
     f.up_row = ggml_row_size((ggml_type) up_type, n_embd);
-    f.d_row = ggml_row_size((ggml_type) d_type, n_ffk);
+    f.d_row = d_q4 ? (size_t) (n_ffk / 32) * 18 : ggml_row_size((ggml_type) d_type, n_ffk);
     f.up_off = f.gu_row * (size_t) n_ff;
     f.down_off = f.up_off + f.up_row * (size_t) n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
@@ -488,8 +493,12 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     gu_rows_ggml(f, blob, act, nt, ff, r0, r1, sg, su);
 }
 
-void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
-                      int r0, int r1) {
+namespace {
+
+// blob: the expert's blob (the EXL3/STQ rows and an NVFP4 tail); down: the down rows themselves (inside the blob at
+// f.down_off, or a separate allocation)
+void down_rows_impl(const NativeFmt& f, const uint8_t* blob, const uint8_t* down, const void* const* hq, int nt,
+                    float* const* out, int r0, int r1) {
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {
         if (stq_pair_supported(f.d_type)) stq_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
@@ -501,7 +510,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
     // the ggml dot is single-token.
     if (avx2 && f.d_type == 20 && iq4nl256_fits((int) f.n_ff)) {   // the same rule as the gate/up rows
-        iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        iq4nl256_down_rows(down, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
     if (f.d_type == GGML_TYPE_MXFP8) {
@@ -511,62 +520,75 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     const int n = (int) f.n_ff;
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
     if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
-        kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        kq256_rows(f.d_type, down, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     float sd = 1.f;
     if (f.d_type == GGML_TYPE_NVFP4) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
     if (!avx512 && avx2 && !f.tail && (nt >= 2 || avxvnni) && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
-        iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        iq1_256_rows(f.d_type, down, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     if (avx512 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
-        nvfp4_512_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
+        nvfp4_512_down_rows(down, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
     }
     if (!avx512 && avx2 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
-        nvfp4_256_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
+        nvfp4_256_down_rows(down, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
     }
     if (avx512 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
-        mxfp4_512_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        mxfp4_512_down_rows(down, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     if (avx2 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
-        mxfp4_256_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        mxfp4_256_down_rows(down, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     if constexpr (platform::kArm64) {
         static const bool neon = cpu_neon_ok();
         if (neon && f.d_type == GGML_TYPE_MXFP4 && mxfp4_neon_fits((int) f.n_embd, (int) f.n_ff)) {
-            mxfp4_neon_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+            mxfp4_neon_down_rows(down, f.d_row, n, hq, nt, out, r0, r1);
             return;
         }
     }
     if (avx512 && f.d_type == GGML_TYPE_IQ1_S && !f.tail && iq1s_512_fits(n)) {
-        iq1s_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        iq1s_512_rows(down, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     // IQ1_M wins at nt == 1 (IQ1_S already took iq1s_512_rows above); the IQ2/IQ3 multi-token kernels only pay off
     // once weight decode is amortized across two or more tokens.
     if (avx512 && !f.tail && iq_exact_512_supported(f.d_type) && (f.d_type == GGML_TYPE_IQ1_M || nt >= 2) &&
         iq1s_512_fits(n)) {
-        iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        iq_exact_512_rows(f.d_type, down, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
-        iq_exact_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        iq_exact_256_rows(f.d_type, down, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     for (int r = r0; r < r1; ++r) {
-        const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
+        const uint8_t* dr = down + (size_t) r * f.d_row;
         for (int t = 0; t < nt; ++t) {
             float s = 0.f;
             dot(n, &s, 0, dr, 0, hq[t], 0, 1);
             out[t][r] = f.tail ? s * sd : s;
         }
     }
+}
+
+}  // namespace
+
+void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
+                      int r0, int r1) {
+    down_rows_impl(f, blob, blob + f.down_off, hq, nt, out, r0, r1);
+}
+
+void native_down_rows_at(const NativeFmt& f, const uint8_t* down, const void* const* hq, int nt, float* const* out,
+                         int r0, int r1) {
+    if (f.tail != 0) return;   // no scale tail outside the blob (the store keeps gate|up and down apart)
+    down_rows_impl(f, down, down, hq, nt, out, r0, r1);
 }
 
 }  // namespace basalt::kernels::cpu

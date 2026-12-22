@@ -35,6 +35,7 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
 option(BASALT_TP2 "Build the Turing (sm_75) two-card tensor-parallel engine for Qwen4-35B-A3B" OFF)
+set(BASALT_TP2_NCARD "2" CACHE STRING "Cards the Turing TP2 engine is built for (1 = single card, 2 = TP2)")
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.

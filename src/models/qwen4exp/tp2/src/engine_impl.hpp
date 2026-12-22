@@ -24,6 +24,11 @@ struct LaneDev {
     int* ctl = nullptr;               // [2]: the lane's position and tag in a batched window
     int* mrope_buf = nullptr;         // the lane's rotary table ([max_ctx][3]), made at its first image
     int* mrope = nullptr;             // mrope_buf while its sequence holds an image, else null (rotary position = cell)
+    // FNX_KV_STREAM: the lane's K/V rows in page-locked host memory: one buffer of KVP_SLOTS slots (K region then V
+    // region a slot), and the device-visible pointers of each attention layer's (and the draft layer's) K/V bases
+    char *hkv_host = nullptr, *hkv_dev = nullptr;
+    std::vector<uint16_t*> hkc, hvc;
+    uint16_t *hmtp_kc = nullptr, *hmtp_vc = nullptr;
 };
 
 struct CardBuf {
@@ -57,8 +62,13 @@ struct CardBuf {
     std::vector<uint16_t*> kc, vc;   // f16: each attention layer's K and V in the paged pool (its offsets in a page)
     uint16_t* pool = nullptr;        // the paged K/V pool (kernels.hpp): n_pages pages of KVP_PAGE halves
     int n_pages = 0;
+    // FNX_KV_STREAM prefill stage: one attention layer's K/V rows in VRAM (all positions: a K region then a V region);
+    // the prompt path reads and writes these, and mirrors the new rows into the lane's host buffer
+    uint16_t *kv_stage = nullptr, *stage_k = nullptr, *stage_v = nullptr;
     int* pt = nullptr;               // the page table (device)
     KvPages pg;
+    // FNX_KV_STREAM decode block cache (kernels.hpp): the current lane's recent K/V blocks kept in VRAM per layer slot
+    KvBlockCache kvc;
     // QSA per attention layer (and the draft layer's): the raw-key ring and the pooled keys (f16); shared scratch
     std::vector<uint16_t*> qsa_ring, qsa_pooled;
     uint16_t *mtp_qsa_ring = nullptr, *mtp_qsa_pooled = nullptr;
@@ -147,6 +157,13 @@ struct CardBuf {
     unsigned long long* route_trace_len = nullptr;
     unsigned long long route_trace_cap = 0;
     int* cache_list = nullptr;       // moe_cache's scratch (with an ExpertCache)
+    // FNX_DEC_SPLIT: the window's expert copies run on cp while the hit experts' MoE runs on st; job_miss: [MAXT * TOPK],
+    // 1 for a job whose expert was not in a slot before the plan; the hit/miss job lists and their counts
+    cudaStream_t cp = nullptr;
+    cudaEvent_t ev_plan = nullptr, ev_copy = nullptr;
+    unsigned char* job_miss = nullptr;
+    Job *jobs_gu_h = nullptr, *jobs_dn_h = nullptr, *jobs_gu_m = nullptr, *jobs_dn_m = nullptr;
+    int *njobs_h = nullptr, *njobs_m = nullptr;
     // FNX_PREFETCH_PROBE=1, card 0: layer l + 1's router on layer l's FFN input, its top 10 per row (guess [NL][MAXT *
     // TOPK]) scored against layer l + 1's picks (cnt [7]: probe_counts)
     float* probe_logits = nullptr;
@@ -156,8 +173,9 @@ struct CardBuf {
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)
 constexpr int ROW_W = D;   // the HC streams of N
-constexpr int LANE_ROW_COLS = 2;
-inline void lane_row_extra(const int**, int, const LaneDev&) {}
+// columns per row of a batched window's lane table: its lane's ctl, its page table, and (streaming) its host K/V base
+constexpr int LANE_ROW_COLS = 3;
+inline void lane_row_extra(const int** rows, int r, const LaneDev& L) { rows[(size_t) 2 * MAXT + r] = reinterpret_cast<const int*>(L.hkv_dev); }
 inline void card_lane(CardBuf& b, const LaneDev& L) {
     b.pt = L.pt;
     b.pg.pt = L.pt;
@@ -168,8 +186,24 @@ inline void card_lane(CardBuf& b, const LaneDev& L) {
         if (is_attn(l)) b.qsa_ring[l] = L.ring[l];
     b.mtp_qsa_ring = L.mtp_ring;
     b.mrope = L.mrope;
+    if (kv_stream()) {   // the lane's K/V rows (its host buffer), the draft layer's slot last
+        for (int l = 0; l < NL; ++l)
+            if (is_attn(l)) {
+                b.kc[l] = L.hkc[l];
+                b.vc[l] = L.hvc[l];
+            }
+        b.mtp_kc = L.hmtp_kc;
+        b.mtp_vc = L.hmtp_vc;
+    }
 }
 inline cudaError_t reset_hists(CardBuf& b) { return cudaMemsetAsync(b.ple_hist, 0, (size_t) 9 * D * 4, b.st); }
+// FNX_KV_STREAM decode block cache: layer slot `slot`'s cache bases into a KvPages copy
+inline void kv_cache_pg(KvPages& pg, const KvBlockCache& c, int slot) {
+    pg.cached = 1;
+    pg.cmap = c.map + (size_t) slot * c.max_blocks;
+    pg.ck = c.kv + (size_t) slot * 2 * (size_t) c.slots * c.block_bytes;
+    pg.cv = pg.ck + (size_t) c.slots * c.block_bytes;
+}
 // the PLE history (lane L's, or the current lane's when L is null) from row `at`'s snapshot
 constexpr int HIST_JOBS = 1;
 inline int hist_jobs(CopyJob* jobs, const CardBuf& b, const LaneDev* L, size_t at) {
@@ -183,6 +217,7 @@ inline const char* window_error(unsigned err, bool draft) {
     if (err & 1u) return "a ring sum timed out";
     if (err & 2u) return "a ring sum met a NaN or inf (or, on the fp16 ring, a value past its range)";
     if (err & 4u) return "an hc read's grid barrier timed out";
+    if (err & 8u) return "the CPU share's merge timed out waiting for the host's rows";
     if (err & 16u) return draft ? "the draft layer's logits hold a NaN or inf" : "the head's logits hold a NaN or inf";
     if (err) return "an error bit no message names";
     return nullptr;

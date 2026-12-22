@@ -5,10 +5,11 @@ on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integra
 (Arm64, sm_121), with what does not fit in VRAM
 (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
 
-## Local addition: Turing (sm_75) TP2 for Qwen4-35B-A3B
+## Local addition: Turing (sm_75) TP2 engine for Qwen4-35B-A3B and Qwen3.8-Flash-Next
 
-This checkout adds an opt-in **two-card tensor-parallel (TP2)** engine for **Qwen4-35B-A3B** on NVIDIA Turing (`sm_75`,
-with NVLink/CUDA P2P), ported from Strata's sFNX split engine. It is a separate executable,
+This checkout adds an opt-in **tensor-parallel (TP2)** engine for **Qwen4-35B-A3B** and **Qwen3.8-Flash-Next** on
+NVIDIA Turing (`sm_75`), ported from Strata's sFNX split engine. Qwen4-35B-A3B runs on two cards with NVLink/CUDA P2P;
+Qwen3.8-Flash-Next runs on one card with 22 GB of VRAM. It is a separate executable,
 `bin/basalt-tp2`; the Blackwell `bin/basalt` engine and its `.basalt` packs are unchanged.
 
 ### What was added
@@ -17,6 +18,15 @@ with NVLink/CUDA P2P), ported from Strata's sFNX split engine. It is a separate 
   (`q4lite`) geometry and two cards (`FNX_NCARD=2`, `FNX_Q4LITE=1`), and the F16 `sm_75` vision sidecar
   `bin/basalt-vision-tp2` it depends on (`tp2_kernels_p2.cu` uses `--split-compile=8` to speed up builds); the option
   is off by default and lives in [CMakeLists.txt](CMakeLists.txt) and [qwen4exp.cmake](src/models/qwen4exp/qwen4exp.cmake).
+  `-DBASALT_TP2_NCARD=1 -DBASALT_TP2_Q4LITE=0` builds the single-card Qwen3.8-Flash-Next engine instead.
+- **Single-card Qwen3.8-Flash-Next:** the Flash-Next geometry on one `sm_75` card with the sm_75 MoE kernels for its
+  IQ3_S set (shared-codebook gate/up paths for IQ3_S/IQ3_XXS/IQ2_S, 640-wide and 8-lane Q4_0 down kernels, prompt
+  `HMMA` token-tile skipping), a CPU share that computes missed experts on the host from page-locked copies while the
+  decode graph runs, prefill stages that lend the arena's coldest slots (re-sized at each pass), and a streaming K/V
+  mode with a VRAM prefill stage and a 4-position decode block cache for a 262,144-token context. Measured on one
+  RTX 2080 Ti 22 GB with the IQ3_S set: decode 56.7 / 56.6 tok/s (zh / en) with MTP `spec 8`, prefill 1,326 tok/s
+  at 28K tokens and 1,316 tok/s at 255K tokens, quality gate 10/10. Details, flags and data:
+  [Flash-Next on one Turing card](docs/models/qwen38-flash-next-sm75.md).
 - **Engine:** the Qwen4 topology is split across both cards on every layer: query/attention heads, GDN heads,
   routed and shared expert widths, and the output vocabulary. The hyper-connections, router and embeddings are
   replicated; each layer exchanges its partial sums across the cards. K/V pages are split across the cards by
@@ -139,7 +149,8 @@ with NVLink/CUDA P2P), ported from Strata's sFNX split engine. It is a separate 
 - **Conversion tools:** `tools/convert/qwen4_split_gguf.py`, `qwen4_split_native.py`, `qwen4_mtp_lr288.py`,
   `mtp_qwen4_rt.py`, `draft_vocab.py` and their GGUF/quant libraries (`basalt_gguf.py`, `basalt_quants.py`,
   `basalt_quant_tables.py`); `test_qwen4_split_gguf.py` passes.
-- **Docs:** [Qwen4-35B-A3B on two Turing cards](docs/models/qwen4-35b-a3b-tp2.md), linked from the model page and
+- **Docs:** [Qwen4-35B-A3B on two Turing cards](docs/models/qwen4-35b-a3b-tp2.md) and
+  [Qwen3.8-Flash-Next on one Turing card](docs/models/qwen38-flash-next-sm75.md), linked from the model pages and
   the models index.
 
 ### Build and run

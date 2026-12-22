@@ -1,7 +1,8 @@
 # Qwen3.8-Flash-Next
 
 Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and
-quality: [precision](../precision/qwen38-flash-next.md).
+quality: [precision](../precision/qwen38-flash-next.md). A single Turing (`sm_75`) card runs the model through the
+opt-in TP2 engine: [Qwen3.8-Flash-Next on one Turing card](qwen38-flash-next-sm75.md).
 
 ## Pack
 

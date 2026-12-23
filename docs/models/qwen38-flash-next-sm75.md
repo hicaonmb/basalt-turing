@@ -111,6 +111,13 @@ section below). For images on the GPU inside the engine set the model entry to `
   the parked conversations; the least recently used are evicted first, and the byte budget stays
   `conversation-cache-mib`. `tp2_engine.py` passes the flag through (`--conversation-cache-mib`,
   `--conversation-cache-slots`).
+- **Console expert map without route counting:** the `XMAP` line's per-cell counts are a pseudo-random flicker
+  (per cell and second), not a tally of routed experts; the cell home (VRAM slot or RAM) still comes from the cache
+  placement (or the routes profile). Route counting costs a kernel launch in every decode window: on Qwen4 (8K,
+  greedy, 3 runs, zh / en) with `FNX_ROUTE_COUNT=1` decode was 135.5-136.2 / 173.1-174.9 tok/s, without it
+  137.2-140.6 / 176.3-178.5 tok/s, and the flicker keeps the same 137.2-137.8 / 176.3-178.5 tok/s with no route
+  kernels and no device-to-host count copy. `FNX_ROUTE_COUNT=1` with `FNX_ROUTE_FILE=path` still dumps the expert
+  tallies when a measurement needs them.
 
 ## Benchmark
 
@@ -167,6 +174,7 @@ thinking off, `max-context 262144`, `conversation-cache-mib 16384`, `conversatio
 | Qwen4, image 1600x1600 (2500 tokens) | ENC | - | **1080 ms** (808 slots, 1313 MiB) |
 | Qwen4, image after 216-slot KV lend | ENC | - | **268 ms**, correct colors |
 | Flash-Next, image 448x448 (196 tokens) | ENC | - | **582 ms** (497 slots, 934 MiB) |
+| Qwen4, decode zh / en with console expert map | 8K, greedy | 135.5-136.2 / 173.1-174.9 tok/s (`FNX_ROUTE_COUNT=1`) | **137.2-137.8 / 176.3-178.5 tok/s** (flicker, no route counting) |
 
 - The swap kernel is at the PCIe floor: on 1.58 MiB slots (Qwen4) a pure host-to-device copy measures 140 us and the
   read/write swap 160 us (about 10.6 GB/s in each direction, full duplex); Flash-Next's 1.88 MiB slots cost about

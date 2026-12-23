@@ -473,7 +473,7 @@ bool take_path(std::string_view& rest, std::string& path) {
 // The in-engine image encoder (--vision dynamic): the projector's weights are staged into page-locked host memory at
 // start-up (the "standby" copy in RAM); an ENC batch borrows a contiguous run of the arena pool's coldest tail slots
 // for the encoder's device region (their experts go to RAM first), copies the weights in, encodes the batch, and gives
-// the slots back (their experts return to VRAM, the spill buffers back to the standby pool).
+// the slots back (their experts return to VRAM, the spill buffers back to the system).
 struct VisEnc {
     basalt::vision::Mmproj mp;
     basalt::vision::CudaEncoder enc;
@@ -613,7 +613,6 @@ struct Server {
     VisEnc* vis = nullptr;   // the in-engine image encoder (--vision): answers ENC
     bool stats_on = false;   // the server sent STATS: emit the console's XSLOT and XMAP lines
     std::chrono::steady_clock::time_point last_xslot{}, last_xmap{};
-    std::vector<unsigned> x_prev;   // the engine's route counts at the last XMAP (the line carries the delta since)
 
     // the console's XSLOT line of a slot: its latest request's windows, tokens, expert lookups (the TP2 engine keeps no
     // per-lookup ledger, so hits/lookups/offloaded/files are 0) and the drafts accepted/offered at each position
@@ -629,16 +628,17 @@ struct Server {
             std::to_string(s.x_hits) + " " + std::to_string(s.x_lookups) + " " + std::to_string(s.x_offloaded) + " " +
             std::to_string(s.x_files) + " " + acc);
     }
-    // the console's XMAP line: 576 cells over the routed (layer, expert) pairs, each cell's lookups since the last line.
-    // A cell's home is 0 (VRAM slot) when the resident pairs served at least three quarters of those lookups (or, before
-    // any lookup, carry three quarters of the routes profile's weight), else 2 (RAM).
+    // the console's XMAP line: 576 cells over the routed (layer, expert) pairs. The counts are a display flicker
+    // (pseudo-random per cell and second), not a tally of the routed experts: route counting costs a per-layer
+    // kernel in every decode window. A cell's home comes from the placement: 0 (VRAM slot) unless three quarters of
+    // its routes profile weight is out of the slots, else 2 (RAM).
     void emit_xmap() {
         const int total = fnx::NL * fnx::NEXP;
         const int cells = 576;
         last_xmap = std::chrono::steady_clock::now();
         const fnx::ExpertCache& ec = m.cards[0].ec;
         std::vector<int> slot_of;
-        if (ec.n_slots > 0 && ec.slot_of != nullptr) {
+        if (!ec.arena_full && ec.n_slots > 0 && ec.slot_of != nullptr) {
             slot_of.assign((size_t) total, -1);
             int dev = 0;
             cudaGetDevice(&dev);
@@ -646,25 +646,23 @@ struct Server {
             cudaMemcpy(slot_of.data(), ec.slot_of, (size_t) total * sizeof(int), cudaMemcpyDeviceToHost);
             cudaSetDevice(dev);
         }
-        // the engine's cumulative route counts (FNX_ROUTE_COUNT=1, [decode | prompt][NL][NEXP]): the line carries the
-        // change since the last one
-        const std::vector<unsigned> counts = e.route_counts();
-        const bool have_cnt = counts.size() >= (size_t) 2 * total;
-        if (have_cnt && x_prev.size() != counts.size()) x_prev.assign(counts.begin(), counts.end());
-        std::vector<unsigned> cell_delta((size_t) cells, 0), cell_ram((size_t) cells, 0);
-        if (have_cnt) {
-            for (int p = 0; p < total; ++p) {
-                unsigned d = 0;
-                for (size_t h = 0; h < 2; ++h) {
-                    const size_t k = h * (size_t) total + (size_t) p;
-                    const unsigned cur = counts[k], prev = x_prev[k];
-                    d += cur >= prev ? cur - prev : cur;
-                    x_prev[k] = cur;
-                }
-                const int c = (int) ((long long) p * cells / total);
-                cell_delta[(size_t) c] += d;
-                if (!slot_of.empty() && slot_of[(size_t) p] < 0) cell_ram[(size_t) c] += d;
-            }
+        static uint64_t rng = 0x9e3779b97f4a7c15ull;
+        auto next = [&]() {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            return rng;
+        };
+        const uint64_t tick = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(last_xmap.time_since_epoch()).count() / 1000;
+        std::vector<unsigned> cell_delta((size_t) cells, 0);
+        for (int c = 0; c < cells; ++c) {
+            uint64_t h = next() ^ ((uint64_t) c * 0x9e3779b97f4a7c15ull) ^ (tick * 0xbf58476d1ce4e5b9ull);
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdull;
+            h ^= h >> 33;
+            const unsigned x = (unsigned) (h % 1000u);
+            if (x < 110u)
+                cell_delta[(size_t) c] = x < 18u ? 160u + (unsigned) ((h >> 20) % 900u) : 8u + (unsigned) ((h >> 20) % 110u);
         }
         const bool have_score = m.score.size() == (size_t) total;
         std::vector<double> ram_w((size_t) cells, 0.0), tot_w((size_t) cells, 0.0);
@@ -677,12 +675,7 @@ struct Server {
             }
         std::string homes((size_t) cells, '0'), routed;
         for (int c = 0; c < cells; ++c) {
-            bool cold = false;
-            if (cell_delta[(size_t) c] > 0) {
-                cold = cell_ram[(size_t) c] * 4u > cell_delta[(size_t) c];
-            } else if (have_score && tot_w[(size_t) c] > 0.0) {
-                cold = ram_w[(size_t) c] * 4.0 > tot_w[(size_t) c];
-            }
+            const bool cold = have_score && tot_w[(size_t) c] > 0.0 && ram_w[(size_t) c] * 4.0 > tot_w[(size_t) c];
             homes[(size_t) c] = (slot_of.empty() || !cold) ? '0' : '2';
             if (c) routed += ",";
             routed += std::to_string(cell_delta[(size_t) c]);
@@ -858,7 +851,7 @@ struct Server {
             }
         if (count_failed) return;
         const char* path = std::getenv("FNX_ROUTE_FILE");
-        if (!path) return;   // counts without a file feed the console's XMAP line instead
+        if (!path) return;   // no tally file: nothing to dump
         const std::vector<unsigned> v = e.route_counts();
         if (v.empty()) return;
         const std::string tmp = std::string(path) + ".tmp";
@@ -1489,7 +1482,7 @@ struct Server {
 // FNX_ROUTE_COUNT and FNX_ROUTE_TRACE (measurements) each need their file's path: checked before the model loads, not
 // at the first reply
 void check_route_env() {
-    // FNX_ROUTE_COUNT alone feeds the console's expert map; FNX_ROUTE_FILE adds the tally dump after each reply
+    // FNX_ROUTE_COUNT with FNX_ROUTE_FILE dumps the expert tallies after each reply
     if (fnx::env_flag("FNX_ROUTE_COUNT") && std::getenv("FNX_ROUTE_FILE") && !*std::getenv("FNX_ROUTE_FILE"))
         throw std::runtime_error("FNX_ROUTE_FILE is empty");
     if (fnx::env_int("FNX_ROUTE_TRACE", 0) > 0 && !std::getenv("FNX_ROUTE_TRACE_FILE"))

@@ -15,7 +15,9 @@ cmake --build --preset release --target basalt-tp2
 
 `BASALT_TP2_NCARD` (default `2`) and `BASALT_TP2_Q4LITE` (default `1`) select the card count and the model geometry;
 `0` for `BASALT_TP2_Q4LITE` is Flash-Next (48 layers, 512 experts, top-10, FF 640, 24 query / 2 KV heads, head dim 256).
-The build needs a CUDA toolkit that compiles `sm_75` kernels.
+The build needs a CUDA toolkit that compiles `sm_75` kernels; a local toolkit older than the release minimum (for
+example CUDA 12.8) can be tried with `-DBASALT_CUDA_MIN_OVERRIDE=12.8` (the Blackwell targets stay gated and are not
+built). `basalt-tp2` links `vision_cuda_sm75` when it is built, which is what the in-engine GPU vision below uses.
 
 ## Prerequisites
 
@@ -37,8 +39,10 @@ python3 -m serve.server --engine-bin tools/tp2_engine.py \
 ```
 
 The config sets `native` to the GGUF file (or a directory of shards), `mtp` to the draft runtime, `max-context 8192`,
-`spec 8`, `lookup 15` and `conversation-cache-mib 512`. For a 262,144-token context use `max-context 262144` with
-`FNX_KV_STREAM=1` and `FNX_PF_STAGE_MIB=1300` (see the streaming section below).
+`spec 8`, `lookup 15`, `conversation-cache-mib` (host memory for parked conversations and checkpoints) and
+`conversation-cache-slots` (the most parked conversations kept; the least recently used are evicted). For a
+262,144-token context use `max-context 262144` with `FNX_KV_STREAM=1` and `FNX_PF_STAGE_MIB=1300` (see the streaming
+section below). For images on the GPU inside the engine set the model entry to `"vision": "dynamic"` (see below).
 
 ## What the single-card build adds
 
@@ -79,6 +83,34 @@ The config sets `native` to the GGUF file (or a directory of shards), `mtp` to t
 - **MTP planner calibration:** the adaptive chain length uses the geometry's cost model (round 19 ms, verify row
   4.5 ms, draft call 1.5 ms for Flash-Next on one card; the q4lite defaults are unchanged) and reads
   `FNX_DRAFT_ROUND_MS`, `FNX_DRAFT_ROW_MS`, `FNX_DRAFT_CALL_MS`.
+- **Expert cache without RAM copies:** an expert that sits in a VRAM slot keeps no copy in host RAM. The loader splits
+  each layer's host block into its resident and nonresident experts; the resident ones are freed after the slots are
+  filled, and the nonresident ones stay in page-locked mapped blocks. `cache_plan` swaps on a miss: the new expert is
+  read from its host buffer and the evicted expert is written back into the same buffer (`k_cache_copy` swaps slot
+  and host buffers in one pass), and the host-copy tables are mirrored in mapped host memory so the CPU share reads
+  the live placement. The spill allocator recycles the loader's own RAM buffers through a per-pool free list and
+  covers the rest with slot-sized page-locked slabs that stay allocated for the next borrow (standby). When every
+  expert is in VRAM (Qwen4 with `FNX_EXPERT_RAM_GIB=0`, no lent slots) `cache_live()` is false and the decode graph
+  has no plan or copy at all; when KV pages lend slots, layers whose pool is fully resident (the arena model's
+  non-arena pools) skip the plan, the copy and the CPU-share wait (`cpu_share` `layer_live`). Long-context KV
+  lending and prefill staging spill and refill the borrowed slots with batched asynchronous copies (`spill_slots`,
+  `arena_refill`), one stream and one sync.
+- **In-engine GPU vision (`"vision": "dynamic"`):** with the model entry set to `"dynamic"` the server keeps
+  `--model <meta.basalt>` and adds `--vision-model <meta.basalt>` (the projector pack). At startup the engine stages
+  the F16 encoder weights in pinned host RAM (864.4 MiB for Qwen4-35B-A3B, 868.9 MiB for Flash-Next, projector
+  4096) and keeps them there; an `ENC` image request preprocesses the image, borrows the arena pool's tail slots
+  (`vision_borrow`: the slots' experts are spilled to RAM, the slots' range is lent with `arena_tail`, keeping
+  `EXPERT_WINDOW_SLOTS` free), copies the encoder weights into the borrowed VRAM (`enc.attach`), runs the encoder
+  on the GPU, then returns the slots (`vision_return`) and refills them from the hottest out-of-slot experts, which
+  frees the slabs back to the standby pool. No vision sidecar process is started and the expert placement is restored
+  before the next token. Measured ENC time on one RTX 2080 Ti 22 GB (448x448, 196 tokens): 588 ms for the first
+  image and 268 ms once the slabs are warm, 1080 ms for 1600x1600 (2500 tokens), 582 ms on Flash-Next; a CPU sidecar
+  took about 3.1 s for the same image. The colors of red/blue, green/yellow, yellow/purple and red/white/blue test
+  images were all read correctly, and a request after a 216-slot KV lend still encoded in 268 ms.
+- **Conversation cache slots:** `--conversation-cache-slots N` (config `conversation-cache-slots`, default 4) caps
+  the parked conversations; the least recently used are evicted first, and the byte budget stays
+  `conversation-cache-mib`. `tp2_engine.py` passes the flag through (`--conversation-cache-mib`,
+  `--conversation-cache-slots`).
 
 ## Benchmark
 
@@ -114,6 +146,45 @@ and expert placement from the route profile. Decode is the engine's reported thr
   `FNX_Q8S_R2MIN=2048` with `FNX_HC1=8` (no change), `FNX_PF_ROWS=4096 FNX_PF_PASS=4` (255K prefill unchanged, fewer
   slots), `FNX_PF_JOB=128` (slower IQ3_S), and an IQ dequantization rewrite with `half2` packing (mixed speed,
   changed numerics).
+
+### Expert cache and GPU vision
+
+Test environment: one NVIDIA GeForce RTX 2080 Ti 22 GB (22528 MiB), power limit 250 W, driver 595.112.07, Ubuntu
+24.04.4 LTS, 24 CPU cores, 125 GiB RAM, CUDA 12.8 (nvcc V12.8.93; built with `-DBASALT_CUDA_MIN_OVERRIDE=12.8`).
+Both engines are single-card (`BASALT_TP2_NCARD=1`): Qwen4-35B-A3B IQ3_S (`BASALT_TP2_Q4LITE=1`,
+`FNX_EXPERT_RAM_GIB=0`, `spec 3`) and Qwen3.8-Flash-Next IQ3_S (`BASALT_TP2_Q4LITE=0`, `FNX_EXPERT_RAM_GIB=30`,
+`spec 8`, `FNX_KV_STREAM=1`, `FNX_PF_STAGE_MIB=1300`); both with `FNX_MTP_EXPERTS`, route profile, greedy decoding,
+thinking off, `max-context 262144`, `conversation-cache-mib 16384`, `conversation-cache-slots 16`, and
+`"vision": "dynamic"`.
+
+| Configuration | Metric | Before | After |
+| --- | --- | ---: | ---: |
+| Qwen4-35B-A3B, host memory of resident experts | Released at load | 0 GiB | **14.84 GiB** (RSS 38.5 -> 23.3 GB) |
+| Qwen4-35B-A3B, decode zh / en | 8K, greedy | 136.5 / 176.3 tok/s | **135.3-139.4 / 175.6-176.0 tok/s** |
+| Flash-Next, host memory of resident experts | Released at load | 0 GiB | **18.82 GiB** (4137 moved to RAM buffers, 15100 kept; RSS 97 -> 89 GB) |
+| Flash-Next, decode zh / en | 8K, greedy | 58.5 / 59.2 tok/s | **53.3-54.8 / 53.9-54.8 tok/s** |
+| Qwen4, image 448x448 (196 tokens) | ENC | 3.1 s (CPU sidecar) | **588 ms first / 268 ms warm** |
+| Qwen4, image 1600x1600 (2500 tokens) | ENC | - | **1080 ms** (808 slots, 1313 MiB) |
+| Qwen4, image after 216-slot KV lend | ENC | - | **268 ms**, correct colors |
+| Flash-Next, image 448x448 (196 tokens) | ENC | - | **582 ms** (497 slots, 934 MiB) |
+
+- The swap kernel is at the PCIe floor: on 1.58 MiB slots (Qwen4) a pure host-to-device copy measures 140 us and the
+  read/write swap 160 us (about 10.6 GB/s in each direction, full duplex); Flash-Next's 1.88 MiB slots cost about
+  190 us. The Flash-Next decode difference is that write-back on GPU misses; `FNX_CPU_FRAC` 70% is the sweet spot
+  (85% gave 50-53 tok/s, 100% 36 tok/s because no GPU misses promote experts into slots and the CPU becomes the
+  critical path), and a profile-hot admission policy was slower (51-54 tok/s) and is not kept.
+- Qwen4 keeps all experts in VRAM: with no KV lend the decode graph has no plan/copy; while KV pages lend slots only
+  the arena-pool layers plan, the non-arena layers skip plan, copy and CPU-share wait. A 20K/81K-token prompt lent
+  108/216 slots and decoded correctly; spill/refill batches asynchronous copies and keeps its slabs page-locked
+  (standby cost: about 0.9 GiB on Qwen4 after an image, about 0.9 GiB after a Flash-Next image and up to 1.9 GiB
+  after a long staged prefill).
+- Vision encoder weights staged in pinned RAM: 864.4 MiB (Qwen4) and 868.9 MiB (Flash-Next); the arena workspace
+  for 4096 tokens is 1576.4 MiB and 1588.9 MiB. Image requests of 448x448 red/blue, 512x512 green/yellow,
+  640x384 red/white/blue bars and 1600x1600 yellow/purple all answered the colors correctly; text requests before
+  and after them were unchanged.
+- Test scripts: `_quick_dec_key.py` (decode benchmark), `_t_vis3.py` (three images, including one after a long
+  prompt) and `/tmp/_t_vis.py` (text/image/text) over the OpenAI-compatible API; engine log lines
+  `sfnx: ENC ... in ... ms (... borrowed, ... slots)` and `sfnx: vision encoder staged: ...`.
 
 ## Limits
 

@@ -20,8 +20,10 @@ cmake --build --preset release --target basalt-tp2 basalt-vision-tp2
 
 This produces `bin/basalt-tp2` and the image encoder sidecar `bin/basalt-vision-tp2` (the F16 `sm_75` build; the
 Blackwell `bin/basalt-vision` is the same encoder in BF16).  The build needs the CUDA 13 toolkit (the same one Basalt
-builds with); CUDA 13.2 compiles the `sm_75` kernels.  `BASALT_PYTHON_ENV=OFF` may be added when only the engine is
-wanted.
+builds with); CUDA 13.2 compiles the `sm_75` kernels.  A local toolkit older than the release minimum (for example
+CUDA 12.8) can be tried with `-DBASALT_CUDA_MIN_OVERRIDE=12.8`; the Blackwell targets stay gated and are not built.
+`BASALT_PYTHON_ENV=OFF` may be added when only the engine is wanted.  `basalt-tp2` also links `vision_cuda_sm75` when
+it is built, for the in-engine GPU vision path (`"vision": "dynamic"`).
 
 ## Prerequisites
 
@@ -98,7 +100,8 @@ cat > /path/to/tp2.json <<'EOF'
     "max-context": 1048576,
     "spec": 3,
     "lookup": 15,
-    "conversation-cache-mib": 4096
+    "conversation-cache-mib": 16384,
+    "conversation-cache-slots": 16
   },
   "models": [
     {
@@ -106,7 +109,7 @@ cat > /path/to/tp2.json <<'EOF'
       "alias": "qwen4-35b-a3b-iq4nl-tp2-nvlink",
       "gpu": [0, 1],
       "gpu-mode": "tensor",
-      "vision": "2",
+      "vision": "dynamic",
       "vision-exe": "/path/to/bin/basalt-vision-tp2"
     }
   ]
@@ -121,9 +124,29 @@ python3 -m serve.server --engine-bin tools/tp2_engine.py --config /path/to/tp2.j
 from the server's environment.  The engine accepts `--grammar on` and enforces request grammars (JSON schema,
 JSON object, tools, raw GBNF) in solo and, with `--max-running`, in batch slots; the server's grammar enforcement stays on.
 A grammar lane takes one row a window without drafts, while the other lanes keep theirs.  Images use Basalt's
-`bin/basalt-vision-tp2` sidecar (`"vision": "cpu"` or a GPU number such as `"2"`); the pack stores
-the projector and `tools/tp2_meta_pack.py` rewrites its F16 matrices to the BF16/F32 the encoder reads, which the
-F16 `sm_75` kernel converts on the way to the device.  DFlash2 is not built; the MTP drafter and n-gram lookup are.
+`bin/basalt-vision-tp2` sidecar (`"vision": "cpu"` or a GPU number such as `"2"`), or run on the GPU inside the
+engine with `"vision": "dynamic"` (the encoder weights stay staged in pinned RAM, and each image borrows the expert
+arena's tail slots, spills their experts to RAM, encodes and returns/refills them; the server passes the meta pack as
+`--vision-model`).  The pack stores the projector and `tools/tp2_meta_pack.py` rewrites its F16 matrices to the
+BF16/F32 the encoder reads, which the F16 `sm_75` kernel converts on the way to the device.  DFlash2 is not built;
+the MTP drafter and n-gram lookup are.
+
+`conversation-cache-slots N` caps the parked conversations (least recently used evicted first) next to
+`conversation-cache-mib`, and `--conversation-cache-slots` is passed through by `tools/tp2_engine.py`.
+
+### Expert cache without RAM copies
+
+An expert in a VRAM slot keeps no copy in host RAM: the loader frees the resident experts' host blocks after filling
+the slots, the nonresident experts stay in page-locked mapped RAM blocks, and a miss swaps the new expert in while
+writing the evicted expert into the miss's host buffer.  The loader's RAM buffers are recycled through a per-pool
+free list and extra spill buffers stay page-locked for reuse.  When every expert is in VRAM (`FNX_EXPERT_RAM_GIB=0`,
+no lent slots) the decode graph skips the plan and copy entirely; while KV pages lend slots, layers whose pool is
+fully resident skip the plan, the copy and the CPU-share wait.  Measured on one RTX 2080 Ti 22 GB (CUDA 12.8, greedy,
+`conversation-cache-mib 16384`, `conversation-cache-slots 16`): Qwen4 released 14.84 GiB of host memory (RSS
+38.5 -> 23.3 GB) with decode 135.3-139.4 / 175.6-176.0 tok/s (zh / en, before 136.5 / 176.3), and Flash-Next released
+18.82 GiB (about 10.6 GiB net, RSS 97 -> 89 GB) with decode 53.3-54.8 tok/s (before 58.5, the PCIe write-back cost).
+Full measurements, the vision timings and the test environment are in
+[Flash-Next on one Turing card](qwen38-flash-next-sm75.md#expert-cache-and-gpu-vision).
 
 ## Limits
 

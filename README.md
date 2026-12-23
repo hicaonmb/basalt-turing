@@ -28,6 +28,16 @@ Qwen3.8-Flash-Next runs on one card with 22 GB of VRAM. It is a separate executa
   tokens 0.8-1.2 s, prefill 1,435 tok/s at 6K tokens, 1,326 tok/s at 28K tokens and 1,316 tok/s at 255K tokens,
   quality gate 10/10. Details, flags and data:
   [Flash-Next on one Turing card](docs/models/qwen38-flash-next-sm75.md).
+- **Expert memory and in-engine GPU vision:** an expert that sits in a VRAM slot no longer keeps a copy in host RAM;
+  a miss swaps the new expert in and writes the evicted one back into the miss's page-locked host buffer, the
+  loader's RAM buffers are recycled through a per-pool free list, and spill buffers stay page-locked for reuse. When
+  every expert is in VRAM (Qwen4 with `FNX_EXPERT_RAM_GIB=0`) the plan and copy are skipped. Host memory released:
+  14.84 GiB on Qwen4, 18.82 GiB on Flash-Next (about 10.6 GiB net; decode 53.4-54.8 tok/s against 58.5 before,
+  the cost of writing evicted experts back over PCIe). `"vision": "dynamic"` runs the image encoder inside the
+  engine on the GPU: its weights stay staged in pinned RAM (864.4 MiB Qwen4 / 868.9 MiB Flash-Next), an image
+  request borrows the arena's tail slots, spills their experts to RAM, encodes, then returns and refills the slots
+  (448x448 in 0.27-0.59 s against 3.1 s on the CPU sidecar). The config also gains
+  `conversation-cache-slots` (parked conversations kept, LRU).
 - **Engine:** the Qwen4 topology is split across both cards on every layer: query/attention heads, GDN heads,
   routed and shared expert widths, and the output vocabulary. The hyper-connections, router and embeddings are
   replicated; each layer exchanges its partial sums across the cards. K/V pages are split across the cards by

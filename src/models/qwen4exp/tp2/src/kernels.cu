@@ -1930,21 +1930,33 @@ __global__ void k_route_trace(const int* topi, int n, int layer, unsigned* trace
 }  // namespace
 namespace {
 // the plan alone (cache_plan, moe.cuh), one warp
-__global__ void __launch_bounds__(32) k_cache_plan(const Job* jobs, const int* njobs, int layer, ExpertCache ec, int* list) {
-    cache_plan(jobs, njobs[0], layer, ec, list);
+__global__ void __launch_bounds__(32) k_cache_plan(const Job* jobs, const int* njobs, int layer, ExpertCache ec, int* list, CacheHost hc) {
+    cache_plan(jobs, njobs[0], layer, ec, list, nullptr, nullptr, 0, hc);
 }
-// the listed experts' matrices (gu_bytes and dn_bytes each, multiples of 16: the layer's) from their host copies to
-// their slots in pool p
+// the listed experts' matrices (gu_bytes and dn_bytes each, multiples of 16: the layer's) moved between their host
+// buffers and their slots in pool p: each entry swaps the slot's old data into the expert's host buffers (old >= 0),
+// or copies them into an empty slot (old < 0)
 __global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const int* list, size_t gu_bytes, size_t dn_bytes) {
-    const int n = list[0];
+    const int n = list[0], cap = ec.n[p];
     const size_t ug = gu_bytes / 16, per = ug + dn_bytes / 16;
+    const int* oldl = list + 1 + cap;
+    const char* const* bp = reinterpret_cast<const char* const*>(list + 2 + 2 * cap);
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) n * per; i += (size_t) gridDim.x * blockDim.x) {
         const int k = (int) (i / per);
         const size_t o = i % per;
-        const int g = list[1 + k];
+        const int g = list[1 + k], old = oldl[k];
         char* at = ec.pool[p] + (size_t) (ec.slot_of[g] - ec.s0[p]) * ec.slot_bytes[p];
-        if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
-        else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
+        const bool gu = o < ug;
+        const size_t j = gu ? o : o - ug;
+        uint4* dst = reinterpret_cast<uint4*>(gu ? at : at + ec.dn_off[p]) + j;
+        uint4* hb = reinterpret_cast<uint4*>(const_cast<char*>(gu ? bp[k] : bp[cap + k])) + j;
+        if (old >= 0) {
+            const uint4 a = *hb, b = *dst;
+            *dst = a;
+            *hb = b;
+        } else {
+            *dst = *hb;
+        }
     }
 }
 }  // namespace
@@ -2038,11 +2050,12 @@ void split_jobs(const Job* gu, const Job* dn, const int* njobs, const unsigned c
     k_split_jobs<<<1, 256, 0, (cudaStream_t) st>>>(gu, dn, njobs, miss, gu_h, dn_h, nj_h, gu_m, dn_m, nj_m);
     ck_launch("split_jobs");
 }
-void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs, const int* njobs) {
+void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, CacheHost hc, int* list, void* st,
+               const Job* jobs, const int* njobs) {
     const int p = ec.pool_of[layer];
     if (gu_stride != ec.dn_off[p] || ec.dn_off[p] + dn_stride != ec.slot_bytes[p])
         throw std::runtime_error("moe_cache: the layer's experts are not its pool's size");
-    if (jobs) k_cache_plan<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list);
+    if (jobs) k_cache_plan<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list, hc);
     k_cache_copy<<<160, 256, 0, (cudaStream_t) st>>>(ec, p, list, gu_stride, dn_stride);
     ck_launch("moe_cache");
 }
@@ -2517,7 +2530,7 @@ namespace fnx {
 #if FNX_KPART == 8
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec, int layer, int* list, const Q8S* sh_gu, int sh_rows, const void* sh_y,
-                  float* sh_out, unsigned char* miss, CpuCtl* ctl, int cpu_pct) {
+                  float* sh_out, unsigned char* miss, CpuCtl* ctl, int cpu_pct, CacheHost hc) {
     cudaStream_t s = (cudaStream_t) st;
     ShexpUp su;
     if (sh_gu) {
@@ -2534,7 +2547,7 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
     unsigned* counter = (unsigned*) (njobs + 1);
     const ExpertCache none{};
     if (ec && (layer < 0 || layer >= NL || !list)) throw std::runtime_error("router_route: a cache plan needs its layer and list");
-#define FNX_RR(t) k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, miss, ctl, cpu_pct)
+#define FNX_RR(t) k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, miss, ctl, cpu_pct, hc)
     switch (T) {
         case 1: FNX_RR(1); break;
         case 2: FNX_RR(2); break;

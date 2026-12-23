@@ -66,6 +66,7 @@ struct GenStats {
     int prompt_tokens = 0, reused = 0, generated = 0;
     double prompt_ms = 0, decode_ms = 0;
     long drafts_accepted = 0, drafts_offered = 0;
+    long pos_offered[16] = {}, pos_accepted[16] = {};   // per draft position (0-based): offered and stood
     int rounds = 0, lookup_rounds = 0;
     // where decode's time goes: the verify windows' wall and GPU time (the slowest card) and their launches; the draft
     // layer's calls, wall and GPU; commits. The rest of decode_ms is the session's own host work
@@ -99,7 +100,8 @@ struct CachedConv {
 struct ConvCache {
     std::vector<CachedConv> parked;
     long clock = 0, evictions = 0;
-    size_t budget = 0;   // bytes of host memory for parked conversations and checkpoints
+    size_t budget = 0;        // bytes of host memory for parked conversations and checkpoints
+    size_t max_convs = 4;     // at most this many parked conversations (the least recently used go first)
 };
 
 class Session {
@@ -117,6 +119,10 @@ public:
     // Refused (no pool pages or context for it): the engine holds the rows read so far, as after a progress that throws
     void read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress = {},
               const ReadHints& hints = {});
+    // called with (rows read so far, prompt tokens) while a prompt pass runs (the live progress inside a chunk)
+    std::function<void(int, int)> on_read_live;
+    // called after each decode round with the running stats
+    std::function<void(const GenStats&)> on_round;
     CacheStats cache_stats() const;
     // the conversation to host memory (when the cache has room and it is long enough) and the lane emptied: its K/V
     // pages go back to the pool

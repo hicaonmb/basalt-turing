@@ -7,12 +7,12 @@
 12 src/models/qwen4exp/tp2/src/cpu_share.cpp
 1 src/models/qwen4exp/tp2/src/df2_bridge.cpp
 1 src/models/qwen4exp/tp2/src/df2_kernels.cuh
-20 src/models/qwen4exp/tp2/src/engine.cu
+21 src/models/qwen4exp/tp2/src/engine.cu
 18 src/models/qwen4exp/tp2/src/engine_common.cu
 2 src/models/qwen4exp/tp2/src/gguf.cpp
 2 src/models/qwen4exp/tp2/src/kernels.cu
 11 src/models/qwen4exp/tp2/src/model.cpp
 21 src/models/qwen4exp/tp2/src/prefill.cu
 5 src/models/qwen4exp/tp2/src/session.cpp
-25 src/models/qwen4exp/tp2/tools/sfnx.cpp
+27 src/models/qwen4exp/tp2/tools/sfnx.cpp
 2 src/models/qwen4exp/tp2/tools/sfnx_input.hpp

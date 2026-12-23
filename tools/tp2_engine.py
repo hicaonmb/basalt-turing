@@ -21,12 +21,12 @@ GRAMMAR_ENABLED = os.environ.get("BASALT_TP2_GRAMMAR", "1").strip().lower() not 
 
 # Engine flags this adapter accepts; the server's flag checks only pass config words listed here.
 FLAGS = ("--native", "--mtp", "--draft", "--draft-model", "--draft-vocab", "--max-context", "--spec", "--lookup", "--conversation-cache-mib",
-         "--batch", "--max-running") + (("--grammar",) if GRAMMAR_ENABLED else ()) + (
+         "--conversation-cache-slots", "--batch", "--max-running") + (("--grammar",) if GRAMMAR_ENABLED else ()) + (
          "--model", "--gpu", "--gpu-mode", "--gpu-share", "--vision-external")
 # Server-side settings the TP2 engine does not take: their value is consumed and left out.
 DROP_VALUE = frozenset({"--model", "--gpu", "--gpu-mode", "--gpu-share"})
 PASS_VALUE = frozenset({"--native", "--mtp", "--draft", "--draft-model", "--draft-vocab", "--max-context", "--spec", "--lookup",
-                        "--conversation-cache-mib", "--batch", "--grammar"})
+                        "--conversation-cache-mib", "--conversation-cache-slots", "--batch", "--grammar"})
 
 
 def gpu_plan(args: list[str]) -> dict:
@@ -62,6 +62,8 @@ def main() -> int:
 
     engine = os.environ.get("BASALT_TP2_BIN") or str(ROOT / "bin" / "basalt-tp2")
     out = [engine, "--serve"]
+    vision_model = None   # the server's --model: the .basalt holding vision/mmproj, for --vision dynamic
+    want_vision_model = False
     i = 0
     while i < len(args):
         arg = args[i]
@@ -73,7 +75,12 @@ def main() -> int:
             continue
         if arg in ("--vision", "--vision-external"):
             out.append("--vision")
+            want_vision_model = arg == "--vision"
             i += 1
+            continue
+        if arg == "--model" and i + 1 < len(args):
+            vision_model = args[i + 1]
+            i += 2
             continue
         if arg in DROP_VALUE:
             i += 2
@@ -94,6 +101,8 @@ def main() -> int:
             continue
         print(f"tp2_engine: unexpected argument {arg}", file=sys.stderr)
         return 2
+    if want_vision_model and vision_model:
+        out += ["--vision-model", vision_model]
     try:
         os.execv(engine, out)
     except OSError as e:

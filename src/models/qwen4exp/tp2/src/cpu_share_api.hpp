@@ -18,8 +18,9 @@ struct CpuShareConfig {
     const int* d_type = nullptr;              // [n_layers] ggml type of the down experts
     const size_t* gu_stride = nullptr;        // [n_layers] bytes per expert gate|up
     const size_t* d_stride = nullptr;         // [n_layers] bytes per expert down
-    const uint8_t* const* host_gu = nullptr;  // [n_layers * NEXP] the experts' host copies (device-mapped pointers)
-    const uint8_t* const* host_dn = nullptr;
+    const char* const* host_gu = nullptr;     // [n_layers * NEXP] the live host-copy table (mapped host memory; the
+    const char* const* host_dn = nullptr;     // engine updates it when an expert swaps in or out; null: in a VRAM slot)
+    const unsigned char* layer_live = nullptr; // [n_layers] 0: every expert in a VRAM slot (no plan to wait for)
     int workers = 0;                          // 0: every physical core but the host's
     int cpu_pct = 70;                         // percent of a window's missed experts computed on the CPU
 };

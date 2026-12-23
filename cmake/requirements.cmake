@@ -25,6 +25,11 @@ function(_basalt_cuda_min)
     _basalt_requirement_failed("${_yml} names no CUDA_VERSION: the minimum CUDA version is read from it")
   endif()
   set(BASALT_CUDA_MIN "${CMAKE_MATCH_1}" PARENT_SCOPE)
+  # Local dev builds: allow an older toolkit to try compiling the stand-alone TP2 target
+  # (the Blackwell targets remain gated by target_arch.cmake and are simply not built).
+  if(BASALT_CUDA_MIN_OVERRIDE)
+    set(BASALT_CUDA_MIN "${BASALT_CUDA_MIN_OVERRIDE}" PARENT_SCOPE)
+  endif()
 endfunction()
 
 function(basalt_check_build_tools)

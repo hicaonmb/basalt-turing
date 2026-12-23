@@ -649,7 +649,8 @@ struct Up {
         w.p = put<uint8_t>(h.data(), h.size());
         return w;
     }
-    // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major
+    // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major. With host_of (an ExpertCache: the experts'
+    // mapped page-locked host copies, host == device under UVA) each expert is assembled straight into host_of[e].
     DW expert_rows2(const Tensor& t1, const Tensor& t2, int r0, int r1, size_t& stride, const char** host_of = nullptr) {
         if (t1.type != t2.type || t1.ne[0] != t2.ne[0] || t1.ne[2] != t2.ne[2]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
         row_range(t1, r0, r1);
@@ -661,14 +662,22 @@ struct Up {
         w.row_bytes = t1.row_bytes();
         stride = (size_t) w.n_out * w.row_bytes;
         const size_t half = (size_t) (r1 - r0) * w.row_bytes, src_mat = (size_t) t1.ne[1] * w.row_bytes;
+        if (host_of) {
+            for (int64_t e = 0; e < t1.ne[2]; ++e) {
+                char* h = const_cast<char*>(host_of[e]);
+                std::memcpy(h, t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+                std::memcpy(h + half, t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+            }
+            return w;
+        }
         std::vector<uint8_t> tmp;
         const size_t bytes = (size_t) t1.ne[2] * stride;
-        uint8_t* h = expert_buf(bytes, host_of, tmp);
+        uint8_t* h = expert_buf(bytes, nullptr, tmp);
         for (int64_t e = 0; e < t1.ne[2]; ++e) {
             std::memcpy(&h[e * stride], t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
             std::memcpy(&h[e * stride + half], t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
         }
-        place(w, h, bytes, stride, host_of);
+        place(w, h, bytes, stride, nullptr);
         return w;
     }
     // f32 tensors' rows one after another
@@ -696,13 +705,21 @@ struct Up {
         w.row_bytes = (size_t) (b1 - b0) * ti.bytes;
         stride = (size_t) w.n_out * w.row_bytes;
         const size_t src_row = t.row_bytes(), src_mat = (size_t) t.ne[1] * src_row;
+        if (host_of) {
+            for (int64_t e = 0; e < t.ne[2]; ++e) {
+                char* h = const_cast<char*>(host_of[e]);
+                for (int r = 0; r < w.n_out; ++r)
+                    std::memcpy(h + (size_t) r * w.row_bytes, t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
+            }
+            return w;
+        }
         std::vector<uint8_t> tmp;
         const size_t bytes = (size_t) t.ne[2] * stride;
-        uint8_t* h = expert_buf(bytes, host_of, tmp);
+        uint8_t* h = expert_buf(bytes, nullptr, tmp);
         for (int64_t e = 0; e < t.ne[2]; ++e)
             for (int r = 0; r < w.n_out; ++r)
                 std::memcpy(&h[e * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
-        place(w, h, bytes, stride, host_of);
+        place(w, h, bytes, stride, nullptr);
         return w;
     }
 };
@@ -805,7 +822,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts) {
+               Store* store, bool host_experts, std::vector<Model::LayerHost>& lh) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
@@ -854,10 +871,56 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     const bool l39_zero_heads = env_int("FNX_L39_ZERO_HEADS", 1) != 0;
     c.L.resize(NL);
     std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0), hdn(hgu.size());   // the experts' host copies
+    // mapped page-locked host blocks, one pair a layer: the nonresident experts' (kept) and the resident ones' (freed
+    // once the Engine has filled its slots); the holder gets every expert in the nonresident block, as before
+    lh.assign(NL, Model::LayerHost{});
+    auto alloc_host = [&](size_t bytes) -> char* {
+        if (!bytes) return nullptr;
+        void* hp = nullptr;
+        const cudaError_t err = store ? (hp = store->host(c.dev, bytes), cudaSuccess) : cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
+        if (err != cudaSuccess)
+            throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
+                                     cudaGetErrorString(err));
+        void* dp = nullptr;
+        if (store) dp = hp;
+        else ck(cudaHostGetDevicePointer(&dp, hp, 0), "place: mapped pointer");
+        if (dp != hp)
+            throw std::runtime_error("fnx: the expert host buffers need unified addressing (their host and device pointers differ)");
+        c.host_bytes += bytes;
+        return (char*) hp;
+    };
     for (int l = 0; l < NL; ++l) {
         LayerW& w = c.L[l];
         const char** hg = host_experts ? hgu.data() + (size_t) l * NEXP : nullptr;
         const char** hd = host_experts ? hdn.data() + (size_t) l * NEXP : nullptr;
+        if (host_experts) {
+            const Tensor& tg = L(l, "ffn_gate_exps.weight");
+            const Tensor& td = L(l, "ffn_down_exps.weight");
+            const size_t gs = (size_t) 2 * (c.ff1 - c.ff0) * tg.row_bytes();
+            const TypeInfo ti = type_info(td.type);
+            const size_t ds = (size_t) td.ne[1] * (size_t) (c.ff1 / ti.block - c.ff0 / ti.block) * ti.bytes;
+            Model::LayerHost& H = lh[(size_t) l];
+            H.gu_stride = gs;
+            H.dn_stride = ds;
+            if (!resident.empty()) {
+                const std::vector<char>& res = resident[(size_t) l];
+                size_t nr = 0, rr = 0;
+                for (int e = 0; e < NEXP; ++e) (res[(size_t) e] ? rr : nr)++;
+                H.nr_gu.p = alloc_host(nr * gs); H.nr_gu.bytes = nr * gs;
+                H.nr_dn.p = alloc_host(nr * ds); H.nr_dn.bytes = nr * ds;
+                H.r_gu.p = alloc_host(rr * gs); H.r_gu.bytes = rr * gs;
+                H.r_dn.p = alloc_host(rr * ds); H.r_dn.bytes = rr * ds;
+                size_t a = 0, b = 0;
+                for (int e = 0; e < NEXP; ++e) {
+                    if (res[(size_t) e]) { hg[e] = H.r_gu.p + b * gs; hd[e] = H.r_dn.p + b * ds; ++b; }
+                    else { hg[e] = H.nr_gu.p + a * gs; hd[e] = H.nr_dn.p + a * ds; ++a; }
+                }
+            } else {   // the holder: one block a layer, every expert in it
+                H.nr_gu.p = alloc_host((size_t) NEXP * gs); H.nr_gu.bytes = (size_t) NEXP * gs;
+                H.nr_dn.p = alloc_host((size_t) NEXP * ds); H.nr_dn.bytes = (size_t) NEXP * ds;
+                for (int e = 0; e < NEXP; ++e) { hg[e] = H.nr_gu.p + (size_t) e * gs; hd[e] = H.nr_dn.p + (size_t) e * ds; }
+            }
+        }
         const char* hp[2] = {"hc_attn_", "hc_ffn_"};
         for (int h = 0; h < 2; ++h) {
             w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
@@ -918,6 +981,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         }
         w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
         w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0, c.ff1, w.down_e_stride, hd);
+        if (host_experts && (w.gu_e_stride != lh[(size_t) l].gu_stride || w.down_e_stride != lh[(size_t) l].dn_stride))
+            throw std::runtime_error("fnx: layer " + std::to_string(l) + "'s expert strides do not match the loader's host blocks");
         w.sh_gu = up.dense(up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
         w.sh_down = up.dense(up.cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
         if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("fnx: the shared expert is not Q8_0");
@@ -1474,6 +1539,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     ple_image = g.i(p + "ple.image_token_id");
 #endif
     cards.resize(NCARD);
+    layer_host.assign(NCARD, std::vector<LayerHost>(NL));
+    hcache.assign(NCARD, CacheHost{});
     // key heads per card (their q and k), value heads (numbered s * NKH + k, listed ascending: the order the card's
     // slices are laid out in) and FF slices, by card_split.hpp's rule
     int kparts[NCARD][2], ffparts[NCARD][2];
@@ -1561,7 +1628,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         th.emplace_back([&, c] {
             try {
                 load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                          how == Load::HOLD || !resident.empty());
+                          how == Load::HOLD || !resident.empty(), layer_host[(size_t) c]);
             } catch (const std::exception& e) {
                 errs[c] = e.what();
                 st.abort("card " + std::to_string(c) + " failed: " + e.what());   // the other cards wait on groups no one gives back
@@ -1570,6 +1637,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (auto& t : th) t.join();
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
+    for (int c = 0; c < NCARD; ++c)
+        if (!cards[(size_t) c].ec_host_gu.empty()) init_host_tables(c);
     // the disk rate only when the disk gave nearly all of it (tools/lab.sh estimates its next cold loads from it)
     const double disk = st.disk_bytes() / 1e9, cache = st.cache_bytes() / 1e9;
     char rate[64] = "";
@@ -1652,6 +1721,40 @@ void each_card(std::vector<CardW>& cards, F f) {
 }
 }  // namespace
 
+// the mapped host-copy mirror of card c's tables, from ec_host_gu/ec_host_dn (allocated once)
+void Model::init_host_tables(int c) {
+    CardW& w = cards[(size_t) c];
+    if (w.ec_host_gu.size() != (size_t) NL * NEXP || w.ec_host_dn.size() != (size_t) NL * NEXP) return;
+    ck(cudaSetDevice(w.dev), "cudaSetDevice");
+    CacheHost& hc = hcache[(size_t) c];
+    const size_t nb = (size_t) NL * NEXP * sizeof(const char*);
+    if (!hc.host_gu) {
+        void *hg = nullptr, *hd = nullptr;
+        ck(cudaHostAlloc(&hg, nb, cudaHostAllocMapped), "host tables");
+        ck(cudaHostAlloc(&hd, nb, cudaHostAllocMapped), "host tables");
+        void *dg = nullptr, *dd = nullptr;
+        ck(cudaHostGetDevicePointer(&dg, hg, 0), "host tables");
+        ck(cudaHostGetDevicePointer(&dd, hd, 0), "host tables");
+        if (dg != hg || dd != hd)
+            throw std::runtime_error("fnx: the host-copy tables need unified addressing (their host and device pointers differ)");
+        hc.host_gu = (const char**) hg;
+        hc.host_dn = (const char**) hd;
+    }
+    std::memcpy(hc.host_gu, w.ec_host_gu.data(), nb);
+    std::memcpy(hc.host_dn, w.ec_host_dn.data(), nb);
+}
+
+// the mirror to the device copy the kernels read (ec.host_gu / ec.host_dn; the card idle)
+void Model::upload_host_tables(int c) {
+    CardW& w = cards[(size_t) c];
+    CacheHost& hc = hcache[(size_t) c];
+    if (!w.ec.host_gu || !hc.host_gu) return;
+    ck(cudaSetDevice(w.dev), "cudaSetDevice");
+    const size_t nb = (size_t) NL * NEXP * sizeof(const char*);
+    ck(cudaMemcpy((void*) w.ec.host_gu, hc.host_gu, nb, cudaMemcpyHostToDevice), "host tables");
+    ck(cudaMemcpy((void*) w.ec.host_dn, hc.host_dn, nb, cudaMemcpyHostToDevice), "host tables");
+}
+
 void Model::place_experts() {
     choose_residency();
     each_card(cards, [&](CardW& c) {
@@ -1669,6 +1772,7 @@ void Model::place_experts() {
             up.expert_cache(resident, hgu, hdn, arena ? &score : nullptr);
         }
         c.expert_bytes = c.bytes - before;
+        init_host_tables((int) (&c - cards.data()));
     });
 }
 

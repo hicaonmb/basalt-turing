@@ -53,7 +53,9 @@ struct CpuShare {
     std::vector<NativeFmt> fmt;            // [NL]
     std::vector<ExpertJobMulti> jobs;      // [CS_MAXP]
     std::vector<uint8_t> nact;             // [MAXT * act_stride]
-    std::vector<const uint8_t*> gu, dn;    // [NL * NEXP] host addresses
+    const char* const* gu_tab = nullptr;   // [NL * NEXP] the live host-copy table (mapped host memory)
+    const char* const* dn_tab = nullptr;
+    std::vector<unsigned char> layer_live;   // [NL] 0: the layer's experts are all in VRAM (no plan)
     size_t act_stride = 0;
     int epoch = 0;
     int cpu_pct = 0;
@@ -78,6 +80,9 @@ CpuShare* cpu_share_create(const CpuShareConfig& cfg) {
     CpuShare* s = new CpuShare();
     s->cpu_pct = cfg.cpu_pct;
     s->stats = std::getenv("FNX_CPU_STATS") != nullptr;
+    s->layer_live.assign((size_t) NL, 1);
+    if (cfg.layer_live)
+        for (int l = 0; l < NL; ++l) s->layer_live[(size_t) l] = cfg.layer_live[l];
     s->fmt.resize((size_t) NL);
     for (int l = 0; l < NL; ++l) {
         NativeFmt& f = s->fmt[(size_t) l];
@@ -97,27 +102,24 @@ CpuShare* cpu_share_create(const CpuShareConfig& cfg) {
     s->act_stride = basalt::kernels::cpu::native_act_stride();
     s->nact.resize((size_t) MAXT * s->act_stride);
     s->jobs.resize((size_t) CS_MAXP);
-    // the experts' host addresses: each layer's host copy is one allocation, its experts stride bytes apart
-    s->gu.assign((size_t) NL * NEXP, nullptr);
-    s->dn.assign((size_t) NL * NEXP, nullptr);
-    for (int l = 0; l < NL; ++l) {
-        for (int e = 0; e < NEXP; ++e) {
-            bool ok = false;
-            const uint8_t* p = host_view(cfg.host_gu[(size_t) l * NEXP + (size_t) e], ok);
-            if (!ok || !p) {
-                std::fprintf(stderr, "fnx: cpu share: off (layer %d expert %d's gate|up host copy is not page-locked host memory)\n", l, e);
-                cpu_share_destroy(s);
-                return nullptr;
-            }
-            s->gu[(size_t) l * NEXP + (size_t) e] = p;
-            p = host_view(cfg.host_dn[(size_t) l * NEXP + (size_t) e], ok);
-            if (!ok || !p) {
-                std::fprintf(stderr, "fnx: cpu share: off (layer %d expert %d's down host copy is not page-locked host memory)\n", l, e);
-                cpu_share_destroy(s);
-                return nullptr;
-            }
-            s->dn[(size_t) l * NEXP + (size_t) e] = p;
+    // the live host-copy table: entries are read per job (a swap moves buffers between experts); null entries are
+    // experts in VRAM slots, which the plan never sends to the CPU
+    {
+        bool ok = false;
+        host_view(cfg.host_gu, ok);
+        if (!ok) {
+            std::fprintf(stderr, "fnx: cpu share: off (the host-copy table is not page-locked host memory)\n");
+            cpu_share_destroy(s);
+            return nullptr;
         }
+        host_view(cfg.host_dn, ok);
+        if (!ok) {
+            std::fprintf(stderr, "fnx: cpu share: off (the host-copy table is not page-locked host memory)\n");
+            cpu_share_destroy(s);
+            return nullptr;
+        }
+        s->gu_tab = cfg.host_gu;
+        s->dn_tab = cfg.host_dn;
     }
     cudaSetDevice(cfg.device);
     void* hp = nullptr;
@@ -202,6 +204,7 @@ void cpu_share_service(CpuShare* s, int T) {
     int gpair[CS_MAXP][MAXT];
     int gtok[CS_MAXP][MAXT];
     for (int l = 0; l < NL; ++l) {
+        if (!s->layer_live[(size_t) l]) continue;   // all its experts in VRAM slots: no plan, no CPU jobs
         const auto w0 = std::chrono::steady_clock::now();
         long long spins = 0;
         while (*(volatile const int*) &ctl->seq[l] != epoch) {
@@ -243,12 +246,18 @@ void cpu_share_service(CpuShare* s, int T) {
             int nj = 0;
             for (int g = 0; g < ng; ++g) {
                 const size_t idx = (size_t) l * NEXP + (size_t) gexp[g];
+                const uint8_t* bg = (const uint8_t*) s->gu_tab[idx];
+                const uint8_t* bd = (const uint8_t*) s->dn_tab[idx];
+                if (!bg || !bd) {   // not in RAM any more (the plan only sends experts with host copies here)
+                    for (int r = 0; r < gcnt[g]; ++r) std::memset(out + (size_t) gpair[g][r] * N, 0, (size_t) N * sizeof(float));
+                    continue;
+                }
                 for (int off = 0; off < gcnt[g]; off += kPoolNt) {
                     const int cnt = gcnt[g] - off < kPoolNt ? gcnt[g] - off : kPoolNt;
                     ExpertJobMulti& j = s->jobs[(size_t) nj++];
                     j = ExpertJobMulti{};
-                    j.blob = s->gu[idx];
-                    j.down = s->dn[idx];
+                    j.blob = bg;
+                    j.down = bd;
                     j.nt = cnt;
                     for (int r = 0; r < cnt; ++r) {
                         j.nact[r] = s->nact.data() + (size_t) gtok[g][off + r] * s->act_stride;

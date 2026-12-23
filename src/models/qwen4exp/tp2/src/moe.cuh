@@ -15,13 +15,17 @@ namespace {
 constexpr int RR_THREADS = 256, RR_WPR = 2, RR_ROWS = RR_THREADS / 32 / RR_WPR;   // two warps per logit row
 
 // one warp: the layer's jobs whose experts are in a slot keep it (ref 2: not to be taken); each other one takes the
-// slot of the layer's pool that the pool's CLOCK hand reaches first with ref 0 (a ref 1 it passes drops to 0), its old
-// expert pointing back at RAM. The hand goes round the pool's slots past its lent ones. list: how many took a slot,
-// then their ids. FNX_CPU_SHARE (ctl): a miss the hash sends to the CPU (cpu_pct % of the misses, per window epoch) takes
-// no slot and no copy (miss 2); the layer's pair flags are published to the control block and seq raised.
+// slot of the layer's pool that the pool's CLOCK hand reaches first with ref 0 (a ref 1 it passes drops to 0). The
+// slot's old expert goes to RAM in the miss expert's host buffers, which the miss leaves empty: the miss expert now
+// lives in the slot (its home) and the victim's buffers hold the victim's data; k_cache_copy swaps the two. list: how
+// many took a slot, then their ids (list[1 + k]), their victims' old ids (-1: an empty slot, list[1 + cap + k]) and
+// the two host buffers each (pointers from list + 2 + 2 * cap: gu at k, dn at cap + k), cap = the pool's slot count.
+// The hand goes round the pool's slots past its lent ones. FNX_CPU_SHARE (ctl): a miss the hash sends to the CPU
+// (cpu_pct % of the misses, per window epoch) takes no slot and no copy (miss 2); the layer's pair flags are published
+// to the control block and seq raised.
 __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache& ec, int* list, unsigned char* miss = nullptr,
-                           CpuCtl* ctl = nullptr, int cpu_pct = 0) {
-    const int lane = threadIdx.x & 31, base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
+                           CpuCtl* ctl = nullptr, int cpu_pct = 0, CacheHost hc = {}) {
+    const int lane = threadIdx.x & 31, base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p], cap = ec.n[p];
     const bool use_cpu = ctl != nullptr && cpu_pct > 0;
     const int epoch = use_cpu ? *(volatile const int*) &ctl->epoch : 0;
     // the layer's pairs (expert + how the GPU must treat it) to the host, then seq
@@ -88,11 +92,20 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
                 hand = (hand + (free ? f + 1 : 32)) % n;
             }
             if (lane == 0) {
-                if (const int o = ec.owner[victim]; o >= 0) {
+                const int o = ec.owner[victim];
+                const char* bg = ec.host_gu[g];
+                const char* bd = ec.host_dn[g];
+                if (o >= 0) {   // the victim's data moves to RAM in the miss's host buffers (k_cache_copy swaps)
+                    ec.host_gu[o] = bg;
+                    ec.host_dn[o] = bd;
+                    if (hc.host_gu) hc.host_gu[o] = bg, hc.host_dn[o] = bd;
+                    ec.ep_gu[o] = bg;
+                    ec.ep_dn[o] = bd;
                     ec.slot_of[o] = -1;
-                    ec.ep_gu[o] = ec.host_gu[o];
-                    ec.ep_dn[o] = ec.host_dn[o];
                 }
+                ec.host_gu[g] = nullptr;
+                ec.host_dn[g] = nullptr;
+                if (hc.host_gu) hc.host_gu[g] = nullptr, hc.host_dn[g] = nullptr;
                 ec.owner[victim] = g;
                 ec.slot_of[g] = victim;
                 ec.ref[victim] = 2;
@@ -100,6 +113,10 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
                 ec.ep_gu[g] = at;
                 ec.ep_dn[g] = at + ec.dn_off[p];
                 list[1 + k] = g;
+                list[1 + cap + k] = o;
+                const char** bp = reinterpret_cast<const char**>(list + 2 + 2 * cap);
+                bp[k] = bg;
+                bp[cap + k] = bd;
             }
             ++k;
             __syncwarp();
@@ -122,7 +139,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
                                                             float* __restrict__ topw, Job* __restrict__ gu, Job* __restrict__ dn,
                                                             int* __restrict__ njobs, unsigned* __restrict__ counter,
                                                             const ExpertCache ec, int layer, int* list, const ShexpUp su,
-                                                            unsigned char* miss, CpuCtl* ctl, int cpu_pct) {
+                                                            unsigned char* miss, CpuCtl* ctl, int cpu_pct, CacheHost hc) {
     static_assert(RR_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the router's launch");
     constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;   // float4 chunks per lane
     const int nrr = (int) gridDim.x - su.blocks;              // the router's own blocks; the shared expert's after them
@@ -260,7 +277,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     }
     if (!ec.n_slots) return;
     __syncthreads();
-    if (warp == 0) cache_plan(gu, nj, layer, ec, list, miss, ctl, cpu_pct);
+    if (warp == 0) cache_plan(gu, nj, layer, ec, list, miss, ctl, cpu_pct, hc);
 }
 
 // rows of one job: tmp[j] = W row . y[ys[j]] for j < n <= TT, G lanes per row

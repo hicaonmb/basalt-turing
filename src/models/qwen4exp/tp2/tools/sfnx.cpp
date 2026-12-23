@@ -29,8 +29,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -39,6 +41,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -46,9 +49,13 @@
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
 #include "../src/session.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
+#include "basalt/vision/encoder_cuda.hpp"
+#include "basalt/vision/mmproj.hpp"
+#include "basalt/vision/preprocess.hpp"
 #include "sfnx_input.hpp"
 
 namespace {
@@ -71,7 +78,9 @@ struct Args {
     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
-    bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
+    int cache_slots = 4;  // at most this many parked conversations
+    bool vision = false;  // GENI / BGENI: prompts with images (the in-engine encoder answers ENC)
+    std::string vision_model;   // --vision-model: the .basalt whose vision/mmproj the in-engine encoder stages
     bool grammar = false; // --grammar on: enforce a request's grammar object
 };
 
@@ -94,6 +103,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--spec") a.K = std::stoi(val());
         else if (k == "--lookup") a.lookup = std::stoi(val());
         else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
+        else if (k == "--conversation-cache-slots") a.cache_slots = std::stoi(val());
         else if (k == "--batch") a.batch = std::stoi(val());
         else if (k == "--grammar") {
             const std::string v = val();
@@ -113,9 +123,12 @@ Args parse_args(int argc, char** argv) {
 #endif
         }
         else if (k == "--vision") a.vision = true;
+        else if (k == "--vision-model") a.vision_model = val();
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
+    if (a.vision && a.vision_model.empty())
+        throw std::runtime_error("--vision needs --vision-model <model.basalt> (the model file holding vision/mmproj)");
     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
     if (a.draft != "mtp" && a.draft != "dflash2" && a.draft != "none") throw std::runtime_error("--draft takes mtp, dflash2 or none");
     if (a.draft == "dflash2") {
@@ -127,6 +140,7 @@ Args parse_args(int argc, char** argv) {
         a.K = 1;                         // no drafter: nothing to verify beyond the single token
     } else if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
+    if (a.cache_slots < 1 || a.cache_slots > 4096) throw std::runtime_error("--conversation-cache-slots must be 1..4096");
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
 }
@@ -410,6 +424,14 @@ struct Slot {
     int sat_out = 0;   // windows in a row it was left out of for want of a free page
     fnx::BatchLane bl;   // with FNX_BATCH_DRAFTS: its next row, drafts and sampler (x and recent are not used)
     std::shared_ptr<basalt::program::grammar::Guard> grammar;   // the request's grammar guard, while it decodes
+    // the console's XSLOT figures for this slot's latest request (windows, tokens, hits, lookups, offloaded, files, and
+    // the per-draft-position accepted/offered counts)
+    long x_windows = 0, x_tokens = 0, x_hits = 0, x_lookups = 0, x_offloaded = 0, x_files = 0;
+    long x_pos_off[16] = {}, x_pos_acc[16] = {};
+    void reset_stats() {
+        x_windows = x_tokens = x_hits = x_lookups = x_offloaded = x_files = 0;
+        for (int j = 0; j < 16; ++j) x_pos_off[j] = x_pos_acc[j] = 0;
+    }
     bool free() const { return !decoding && !paused; }
 };
 
@@ -423,6 +445,160 @@ constexpr int ADMIT_REPLY = 2048;
 // the slots go back to the experts; the upkeep runs at most this often
 constexpr std::chrono::seconds IDLE_PARK{120}, UPKEEP{5};
 
+// One ENC path: quoted with the server's \\ and \" escapes, or an unquoted run up to the next space.
+bool take_path(std::string_view& rest, std::string& path) {
+    path.clear();
+    if (!rest.empty() && rest.front() == '"') {
+        rest.remove_prefix(1);
+        while (!rest.empty()) {
+            const char c = rest.front();
+            rest.remove_prefix(1);
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (rest.empty()) return false;
+                path.push_back(rest.front());
+                rest.remove_prefix(1);
+            } else {
+                path.push_back(c);
+            }
+        }
+        return false;
+    }
+    const size_t sp = rest.find(' ');
+    path.assign(rest.substr(0, sp));
+    rest.remove_prefix(sp == std::string_view::npos ? rest.size() : sp);
+    return !path.empty();
+}
+
+// The in-engine image encoder (--vision dynamic): the projector's weights are staged into page-locked host memory at
+// start-up (the "standby" copy in RAM); an ENC batch borrows a contiguous run of the arena pool's coldest tail slots
+// for the encoder's device region (their experts go to RAM first), copies the weights in, encodes the batch, and gives
+// the slots back (their experts return to VRAM, the spill buffers back to the standby pool).
+struct VisEnc {
+    basalt::vision::Mmproj mp;
+    basalt::vision::CudaEncoder enc;
+    basalt::vision::Geometry geo;
+    int n_embd = 0;
+
+    bool open(const std::string& model, int device, std::string& err) {
+        basalt::core::ModelFile file;
+        if (!file.open(model, err, true) || file.range("vision/mmproj").empty()) {
+            if (err.empty()) err = model + " has no vision/mmproj section";
+            return false;
+        }
+        if (!mp.open(file.range("vision/mmproj"), err)) return false;
+        n_embd = mp.hp().proj;
+        if (cudaSetDevice(device) != cudaSuccess) {
+            err = "cannot select the encoder's card";
+            return false;
+        }
+        if (!enc.stage(mp, true, err)) return false;
+        mp.release();   // the weights are in the pinned image: give the mapped file back
+        if (!enc.create(err)) return false;
+        std::fprintf(stderr, "sfnx: vision encoder staged: %.1f MiB weights in RAM, arena %.1f MiB at max %d tokens\n",
+                     (double) enc.weights_bytes() / (1 << 20), (double) enc.arena_bytes(geo.max_tokens) / (1 << 20), geo.max_tokens);
+        return true;
+    }
+
+    // "ENC <image> <out> [<image> <out> ...]" (ENCM the same): one ENC OK / ENC ERR line per image, in order; the batch
+    // stops at the first error (the server raises on the ENC ERR line and waits for no more)
+    void handle(const std::string& line, const std::string& cmd, fnx::Engine& e) {
+        const auto t_all = std::chrono::steady_clock::now();
+        std::vector<std::string> paths;
+        std::string_view rest(line);
+        rest.remove_prefix(std::min(cmd.size() + 1, rest.size()));
+        for (;;) {
+            while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+            if (rest.empty()) break;
+            std::string p;
+            if (!take_path(rest, p)) {
+                say("ENC ERR malformed ENC line");
+                return;
+            }
+            paths.push_back(std::move(p));
+        }
+        if (paths.empty() || paths.size() % 2 != 0) {
+            say("ENC ERR expected: ENC <image> <output> ...");
+            return;
+        }
+        const int njob = (int) (paths.size() / 2);
+        struct Job {
+            std::string out;
+            basalt::vision::Size sz;
+            std::vector<float> patches;
+            int nx = 0, ny = 0, n = 0;
+        };
+        std::vector<Job> jobs((size_t) njob);
+        int max_tokens = 0;
+        for (int i = 0; i < njob; ++i) {
+            Job& j = jobs[(size_t) i];
+            j.out = paths[(size_t) (2 * i + 1)];
+            std::ifstream f(paths[(size_t) (2 * i)], std::ios::binary);
+            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            const bool read_ok = static_cast<bool>(f);
+            f.close();
+            basalt::vision::Image img;
+            std::string ierr;
+            if (!read_ok || bytes.empty() || !basalt::vision::decode_image(bytes.data(), bytes.size(), img, ierr)) {
+                say("ENC ERR cannot read the image " + paths[(size_t) (2 * i)]);
+                return;
+            }
+            j.sz = basalt::vision::fit_size(img.w, img.h, geo);
+            std::vector<float> planar;
+            basalt::vision::normalize_planar(basalt::vision::to_canvas(img, j.sz), planar);
+            basalt::vision::patchify(planar, j.sz, geo, j.patches);
+            j.nx = j.sz.w / 32;
+            j.ny = j.sz.h / 32;
+            j.n = j.nx * j.ny;
+            max_tokens = std::max(max_tokens, j.n);
+        }
+        std::string verr;
+        const fnx::Engine::VisLoan loan = e.vision_borrow(enc.arena_bytes(max_tokens), verr);
+        if (!loan.base) {
+            say("ENC ERR cannot borrow VRAM for the image encoder: " + verr);
+            return;
+        }
+        bool attached = false;
+        for (int i = 0; i < njob; ++i) {
+            Job& j = jobs[(size_t) i];
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!attached) {
+                if (!enc.attach(loan.base, loan.bytes, max_tokens, verr)) {
+                    say("ENC ERR the vision encoder could not attach: " + verr);
+                    break;
+                }
+                attached = true;
+            }
+            std::vector<float> out;
+            if (!enc.encode(j.patches, j.sz, out)) {
+                say("ENC ERR the vision encoder failed: " + enc.last_error());
+                break;
+            }
+            FILE* o = std::fopen(j.out.c_str(), "wb");
+            if (!o) {
+                say("ENC ERR cannot write " + j.out + " (errno " + std::to_string(errno) + ")");
+                break;
+            }
+            const int32_t hdr[5] = {0x31455653, j.n, j.nx, j.ny, n_embd};
+            const bool ok = std::fwrite(hdr, sizeof hdr, 1, o) == 1 &&
+                            std::fwrite(out.data(), sizeof(float) * (size_t) n_embd, (size_t) j.n, o) == (size_t) j.n;
+            std::fclose(o);
+            if (!ok) {
+                say("ENC ERR short write to " + j.out);
+                break;
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            say("ENC OK " + std::to_string(j.n) + " " + std::to_string(j.nx) + " " + std::to_string(j.ny) + " " +
+                std::to_string((long) std::llround(ms)));
+        }
+        if (attached) enc.detach();
+        e.vision_return(loan);
+        std::fprintf(stderr, "sfnx: ENC %d image(s) in %.0f ms (%zu MiB borrowed, %d slots)\n", njob,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all).count(), loan.bytes >> 20,
+                     loan.hi - loan.lo);
+    }
+};
+
 struct Server {
     Args a;
     fnx::Model& m;
@@ -434,6 +610,92 @@ struct Server {
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
     const basalt::program::grammar::PackVocab* grammar_vocab = nullptr;
+    VisEnc* vis = nullptr;   // the in-engine image encoder (--vision): answers ENC
+    bool stats_on = false;   // the server sent STATS: emit the console's XSLOT and XMAP lines
+    std::chrono::steady_clock::time_point last_xslot{}, last_xmap{};
+    std::vector<unsigned> x_prev;   // the engine's route counts at the last XMAP (the line carries the delta since)
+
+    // the console's XSLOT line of a slot: its latest request's windows, tokens, expert lookups (the TP2 engine keeps no
+    // per-lookup ledger, so hits/lookups/offloaded/files are 0) and the drafts accepted/offered at each position
+    void emit_xslot(int i) {
+        const Slot& s = slots[(size_t) i];
+        std::string acc;
+        for (int j = 0; j < 16 && s.x_pos_off[j] > 0; ++j) {
+            if (!acc.empty()) acc += ",";
+            acc += std::to_string(s.x_pos_acc[j]) + "/" + std::to_string(s.x_pos_off[j]);
+        }
+        if (acc.empty()) acc = "-";
+        say("XSLOT " + std::to_string(i) + " " + std::to_string(s.x_windows) + " " + std::to_string(s.x_tokens) + " " +
+            std::to_string(s.x_hits) + " " + std::to_string(s.x_lookups) + " " + std::to_string(s.x_offloaded) + " " +
+            std::to_string(s.x_files) + " " + acc);
+    }
+    // the console's XMAP line: 576 cells over the routed (layer, expert) pairs, each cell's lookups since the last line.
+    // A cell's home is 0 (VRAM slot) when the resident pairs served at least three quarters of those lookups (or, before
+    // any lookup, carry three quarters of the routes profile's weight), else 2 (RAM).
+    void emit_xmap() {
+        const int total = fnx::NL * fnx::NEXP;
+        const int cells = 576;
+        last_xmap = std::chrono::steady_clock::now();
+        const fnx::ExpertCache& ec = m.cards[0].ec;
+        std::vector<int> slot_of;
+        if (ec.n_slots > 0 && ec.slot_of != nullptr) {
+            slot_of.assign((size_t) total, -1);
+            int dev = 0;
+            cudaGetDevice(&dev);
+            cudaSetDevice(m.cards[0].dev);
+            cudaMemcpy(slot_of.data(), ec.slot_of, (size_t) total * sizeof(int), cudaMemcpyDeviceToHost);
+            cudaSetDevice(dev);
+        }
+        // the engine's cumulative route counts (FNX_ROUTE_COUNT=1, [decode | prompt][NL][NEXP]): the line carries the
+        // change since the last one
+        const std::vector<unsigned> counts = e.route_counts();
+        const bool have_cnt = counts.size() >= (size_t) 2 * total;
+        if (have_cnt && x_prev.size() != counts.size()) x_prev.assign(counts.begin(), counts.end());
+        std::vector<unsigned> cell_delta((size_t) cells, 0), cell_ram((size_t) cells, 0);
+        if (have_cnt) {
+            for (int p = 0; p < total; ++p) {
+                unsigned d = 0;
+                for (size_t h = 0; h < 2; ++h) {
+                    const size_t k = h * (size_t) total + (size_t) p;
+                    const unsigned cur = counts[k], prev = x_prev[k];
+                    d += cur >= prev ? cur - prev : cur;
+                    x_prev[k] = cur;
+                }
+                const int c = (int) ((long long) p * cells / total);
+                cell_delta[(size_t) c] += d;
+                if (!slot_of.empty() && slot_of[(size_t) p] < 0) cell_ram[(size_t) c] += d;
+            }
+        }
+        const bool have_score = m.score.size() == (size_t) total;
+        std::vector<double> ram_w((size_t) cells, 0.0), tot_w((size_t) cells, 0.0);
+        if (have_score)
+            for (int p = 0; p < total; ++p) {
+                const int c = (int) ((long long) p * cells / total);
+                const double w = std::max(0.0, m.score[(size_t) p]);
+                tot_w[(size_t) c] += w;
+                if (!slot_of.empty() && slot_of[(size_t) p] < 0) ram_w[(size_t) c] += w;
+            }
+        std::string homes((size_t) cells, '0'), routed;
+        for (int c = 0; c < cells; ++c) {
+            bool cold = false;
+            if (cell_delta[(size_t) c] > 0) {
+                cold = cell_ram[(size_t) c] * 4u > cell_delta[(size_t) c];
+            } else if (have_score && tot_w[(size_t) c] > 0.0) {
+                cold = ram_w[(size_t) c] * 4.0 > tot_w[(size_t) c];
+            }
+            homes[(size_t) c] = (slot_of.empty() || !cold) ? '0' : '2';
+            if (c) routed += ",";
+            routed += std::to_string(cell_delta[(size_t) c]);
+        }
+        say("XMAP experts " + std::to_string(total) + " " + homes + " " + routed);
+    }
+    void emit_stats() {
+        if (!stats_on) return;
+        last_xslot = std::chrono::steady_clock::now();
+        emit_xmap();
+        for (int i = 0; i < (int) slots.size(); ++i)
+            if (slots[(size_t) i].x_windows > 0 || slots[(size_t) i].decoding) emit_xslot(i);
+    }
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
     // the latest request, which here decodes in a slot)
@@ -484,10 +746,11 @@ struct Server {
     }
 
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input,
-           const basalt::program::grammar::PackVocab* grammar_vocab_ = nullptr)
-        : a(args), m(model), e(eng), in(input), grammar_vocab(grammar_vocab_) {
+           const basalt::program::grammar::PackVocab* grammar_vocab_ = nullptr, VisEnc* vis_ = nullptr)
+        : a(args), m(model), e(eng), in(input), grammar_vocab(grammar_vocab_), vis(vis_) {
         cache = std::make_shared<fnx::ConvCache>();
         cache->budget = (size_t) a.cache_mib << 20;
+        cache->max_convs = (size_t) a.cache_slots;
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
@@ -594,9 +857,10 @@ struct Server {
                 }
             }
         if (count_failed) return;
+        const char* path = std::getenv("FNX_ROUTE_FILE");
+        if (!path) return;   // counts without a file feed the console's XMAP line instead
         const std::vector<unsigned> v = e.route_counts();
         if (v.empty()) return;
-        const char* path = std::getenv("FNX_ROUTE_FILE");
         const std::string tmp = std::string(path) + ".tmp";
         if (!write_u32s(tmp.c_str(), "wb", v) || std::rename(tmp.c_str(), path) != 0) {
             std::fprintf(stderr, "sfnx: FNX_ROUTE_FILE: cannot write %s (%s): route counting stopped\n", path, std::strerror(errno));
@@ -806,9 +1070,13 @@ struct Server {
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
-    std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq](int done, int total) {
-            say("PP " + std::to_string(done) + " " + std::to_string(total));
+    std::function<void(int, int)> progress(int slot, long seq, const fnx::GenStats* st, std::chrono::steady_clock::time_point t0) {
+        return [this, slot, seq, st, t0](int done, int total) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const long read = (long) done - (st ? st->reused : 0);
+            char buf[128];
+            std::snprintf(buf, sizeof buf, "PP %d %d %.0f %.1f", done, total, ms, ms > 0.0 ? 1000.0 * (double) read / ms : 0.0);
+            say(buf);
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
@@ -843,9 +1111,10 @@ struct Server {
     }
 
     void done_line(const fnx::GenStats& st, fnx::Finish f) {
-        char buf[256];
-        std::snprintf(buf, sizeof buf, "DONE %d %d %.1f %.1f %s %ld %ld %d", st.generated, st.prompt_tokens, st.prompt_ms, st.decode_ms,
-                      fnx::finish_name(f), st.drafts_accepted, st.drafts_offered, st.reused);
+        char buf[320];
+        std::snprintf(buf, sizeof buf, "DONE %d %d %.1f %.1f %s %ld %ld %d 0 0 0 0 0.0 %d 0 %d %.1f", st.generated, st.prompt_tokens,
+                      st.prompt_ms, st.decode_ms, fnx::finish_name(f), st.drafts_accepted, st.drafts_offered, st.reused,
+                      st.prompt_tokens - st.reused, st.rounds, st.prompt_ms);
         say(buf);
     }
 
@@ -918,6 +1187,7 @@ struct Server {
         }
         fnx::Session& s = lane_for(slot);
         slots[(size_t) slot].used = ++clock;
+        slots[(size_t) slot].reset_stats();
         // the prompt and the start of its reply, as an admission takes (idle lanes parked for them now); later pages as
         // the reply grows, idle lanes parked for them then (on_pool_short below), so a request that sets no max_tokens
         // (max_new: the rest of the context) does not empty every idle lane before its first token
@@ -928,13 +1198,37 @@ struct Server {
             return;
         }
         fnx::GenStats st;
+        const auto t0 = std::chrono::steady_clock::now();
+        double last_pl = -1e9;
+        s.on_read_live = [&, t0](int at, int total) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (ms - last_pl < 300.0) return;
+            last_pl = ms;
+            const long read = (long) at - st.reused;
+            char buf[128];
+            std::snprintf(buf, sizeof buf, "PL %d %d %.0f %.1f", at, total, ms, ms > 0.0 ? 1000.0 * (double) read / ms : 0.0);
+            say(buf);
+        };
+        s.on_round = [this, slot](const fnx::GenStats& rs) {
+            Slot& q = slots[(size_t) slot];
+            q.x_windows = rs.rounds;
+            q.x_tokens = rs.generated;
+            for (int j = 0; j < 16; ++j) q.x_pos_off[j] = rs.pos_offered[j], q.x_pos_acc[j] = rs.pos_accepted[j];
+            const auto now = std::chrono::steady_clock::now();
+            if (stats_on && now - last_xslot > std::chrono::milliseconds(500)) {
+                last_xslot = now;
+                emit_xslot(slot);
+            }
+            if (stats_on && now - last_xmap > std::chrono::milliseconds(1000)) emit_xmap();
+        };
         try {
             reading = slot;
             e.set_pass_rows(any_decoding() ? 8192 : 0);   // other requests decode: they run between passes, so a pass stays at most 8192 rows (what 2 chunks of 4096 were)
-            s.read(r.ids, st, progress(-1, r.seq), r.hints);
+            s.read(r.ids, st, progress(-1, r.seq, &st, t0), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
+            s.on_read_live = nullptr;
             st.prompt_tokens = it.read;   // as far as the read got (st.reused of them reused), not the whole prompt
             // given way (not stopped): the lane with the part read goes to the slot the BYIELD named, which the front
             // end's BGEN for the rest of this prompt will name
@@ -952,9 +1246,11 @@ struct Server {
             return;
         } catch (const fnx::Refused& ex) {   // no room for the read: this request fails, the lane keeps what was read
             reading = -1;
+            s.on_read_live = nullptr;
             read_refused(slot, ex, "GEN");
             return;
         }
+        s.on_read_live = nullptr;
         say("RESUME " + std::to_string(st.reused));
         // the reply's pages beyond what was made room for: idle lanes parked as it needs them (nothing else decodes)
         struct PoolShort {
@@ -964,7 +1260,18 @@ struct Server {
         e.on_pool_short = [this, slot](int, int pages) { make_room(e.free_pages() + pages, slot); };
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st,
                                          guard.get());
+        s.on_round = nullptr;
+        {
+            Slot& q = slots[(size_t) slot];
+            q.x_windows = st.rounds;
+            q.x_tokens = st.generated;
+            for (int j = 0; j < 16; ++j) q.x_pos_off[j] = st.pos_offered[j], q.x_pos_acc[j] = st.pos_accepted[j];
+        }
         done_line(st, f);
+        if (stats_on) {
+            emit_xslot(slot);
+            emit_xmap();
+        }
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
                              "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round)\n",
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
@@ -1004,6 +1311,7 @@ struct Server {
         }
         sl.used = ++clock;
         sl.seq = r.seq;
+        sl.reset_stats();
         // the prompt's pages and the first ADMIT_REPLY tokens of its reply (the lane's own count: it may restart), and
         // room for the decoding slots to grow while it reads; short of that, the decoding slots go on until enough of
         // them end
@@ -1028,10 +1336,11 @@ struct Server {
             decode_step();
         }
         fnx::GenStats st;
+        const auto t0 = std::chrono::steady_clock::now();
         try {
             reading = i;
             e.set_pass_rows(any_decoding() ? 8192 : 0);
-            s.read(r.ids, st, progress(i, r.seq), r.hints);
+            s.read(r.ids, st, progress(i, r.seq, &st, t0), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
@@ -1128,7 +1437,23 @@ struct Server {
             if (line.empty()) continue;
             const std::string cmd = line.substr(0, line.find(' '));
             if (cmd == "QUIT") return;
-            if (cmd == "STATS") continue;   // the Basalt server asks once after READY; sFNX has no console figures
+            if (cmd == "STATS") {   // the Basalt server asks once after READY: the console's expert map and slot figures
+                stats_on = true;
+                emit_stats();
+                continue;
+            }
+            if (cmd == "ENC" || cmd == "ENCM") {
+                if (!vis) {
+                    say("ENC ERR this engine was started without an image encoder");
+                    continue;
+                }
+                vis->handle(line, cmd, e);
+                continue;
+            }
+            if (cmd == "ENCV") {
+                say("ENC ERR video is not supported by the tp2 engine");
+                continue;
+            }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;
@@ -1164,7 +1489,9 @@ struct Server {
 // FNX_ROUTE_COUNT and FNX_ROUTE_TRACE (measurements) each need their file's path: checked before the model loads, not
 // at the first reply
 void check_route_env() {
-    if (fnx::env_flag("FNX_ROUTE_COUNT") && !std::getenv("FNX_ROUTE_FILE")) throw std::runtime_error("FNX_ROUTE_COUNT needs FNX_ROUTE_FILE");
+    // FNX_ROUTE_COUNT alone feeds the console's expert map; FNX_ROUTE_FILE adds the tally dump after each reply
+    if (fnx::env_flag("FNX_ROUTE_COUNT") && std::getenv("FNX_ROUTE_FILE") && !*std::getenv("FNX_ROUTE_FILE"))
+        throw std::runtime_error("FNX_ROUTE_FILE is empty");
     if (fnx::env_int("FNX_ROUTE_TRACE", 0) > 0 && !std::getenv("FNX_ROUTE_TRACE_FILE"))
         throw std::runtime_error("FNX_ROUTE_TRACE needs FNX_ROUTE_TRACE_FILE");
 }
@@ -1369,6 +1696,7 @@ int main(int argc, char** argv) {
     std::optional<fnx::df2::Bridge> df2;
     std::optional<fnx::Engine> e;
     std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
+    std::optional<VisEnc> vis_enc;
     try {
         m.emplace(a.gguf.c_str());
         if (a.draft == "dflash2") {
@@ -1386,12 +1714,17 @@ int main(int argc, char** argv) {
             if (!build_grammar_vocab(*m, pv, gerr)) throw std::runtime_error("grammar: " + gerr);
             grammar_vocab = std::move(pv);
         }
+        if (a.vision) {   // the encoder's weights staged into page-locked RAM; its device region is borrowed per ENC
+            vis_enc.emplace();
+            std::string verr;
+            if (!vis_enc->open(a.vision_model, m->cards[0].dev, verr)) throw std::runtime_error("vision: " + verr);
+        }
     } catch (const std::exception& ex) {
         fail(ex);
     }
     Input in;
     try {
-        Server srv(a, *m, *e, in, grammar_vocab ? &*grammar_vocab : nullptr);
+        Server srv(a, *m, *e, in, grammar_vocab ? &*grammar_vocab : nullptr, vis_enc ? &*vis_enc : nullptr);
         std::string vfree;   // each card's, "a / b / c"
         for (const long v : e->free_vram_mib()) vfree += (vfree.empty() ? "" : " / ") + std::to_string(v);
         std::fprintf(stderr,
@@ -1407,8 +1740,41 @@ int main(int argc, char** argv) {
         if (fnx::NCARD > 3)
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
+        // the console's INFO facts: the card's bus id, expert slots and their bytes, the experts left in RAM, and the
+        // routed pair count (the server reads expert_total from spill_total)
+        std::string cards_fact, ram_mib = "0";
+        {
+            const fnx::CardW& cw = m->cards[0];
+            const fnx::ExpertCache& ec = cw.ec;
+            long long vram_bytes = 0, ram_bytes = 0;
+            const int total = fnx::NL * fnx::NEXP;
+            if (ec.n_slots > 0 && ec.slot_of != nullptr) {
+                for (int p = 0; p < ec.n_pools; ++p) vram_bytes += (long long) ec.n[p] * (long long) ec.slot_bytes[p];
+                std::vector<int> slot_of((size_t) total, -1);
+                int prev = 0;
+                cudaGetDevice(&prev);
+                cudaSetDevice(cw.dev);
+                cudaMemcpy(slot_of.data(), ec.slot_of, (size_t) total * sizeof(int), cudaMemcpyDeviceToHost);
+                cudaSetDevice(prev);
+                for (int l = 0; l < fnx::NL; ++l)
+                    for (int x = 0; x < fnx::NEXP; ++x)
+                        if (slot_of[(size_t) l * fnx::NEXP + x] < 0)
+                            ram_bytes += (long long) (cw.L[(size_t) l].gu_e_stride + cw.L[(size_t) l].down_e_stride);
+            } else {
+                for (int l = 0; l < fnx::NL; ++l)
+                    vram_bytes += (long long) fnx::NEXP * (long long) (cw.L[(size_t) l].gu_e_stride + cw.L[(size_t) l].down_e_stride);
+            }
+            char bus[32] = "";
+            if (cudaDeviceGetPCIBusId(bus, sizeof bus, cw.dev) != cudaSuccess) bus[0] = 0;
+            cards_fact = std::string(bus) + "/" + std::to_string(ec.n_slots > 0 ? ec.n_slots : total) + "/-/" +
+                         std::to_string(vram_bytes >> 20) + "/-";
+            ram_mib = std::to_string(ram_bytes >> 20);
+        }
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
-            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
+            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") + " cards=" + cards_fact +
+            " ram_experts_mib=" + ram_mib + " spill_experts=0 spill_total=" + std::to_string(fnx::NL * fnx::NEXP) +
+            " spill_bytes=0");
+        if (a.vision) say("VIDEO off the tp2 engine encodes images only");
         say("READY " + std::to_string(a.max_ctx) + " stop");
         in.prompt_slots = a.batch;
         in.respond = [](const std::string& line) { say(line); };

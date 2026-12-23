@@ -259,13 +259,18 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             e_.on_prefill_chunk = [&, pos](int done) {
                 if (progress) progress((int) pos + done, n);
             };
+            e_.on_prefill_layer = [&, pos](int rows_done) {
+                if (on_read_live) on_read_live((int) pos + rows_done, n);
+            };
             try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
                 e_.prefill(seg, prompt[end]);
             } catch (...) {
                 e_.on_prefill_chunk = nullptr;
+                e_.on_prefill_layer = nullptr;
                 throw;
             }
             e_.on_prefill_chunk = nullptr;
+            e_.on_prefill_layer = nullptr;
             pos = end;
         }
         if (end == body) break;
@@ -350,9 +355,10 @@ void Session::reload(const Engine::SeqState& s) {
     live_.used = ++cache_->clock;
 }
 
-// least recently used parked conversations out until the held states and `need` more fit the budget
+// least recently used parked conversations out until the held states and `need` more fit the budget and the parked
+// count is within the limit
 void Session::evict(size_t need) {
-    while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {
+    while ((bytes_held() + need > cache_->budget || cache_->parked.size() > cache_->max_convs) && !cache_->parked.empty()) {
         size_t old = 0;
         for (size_t i = 1; i < cache_->parked.size(); ++i)
             if (cache_->parked[i].used < cache_->parked[old].used) old = i;
@@ -635,6 +641,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
         st.drafts_accepted += used - 1;
+        for (size_t j = 0; j < drafts.size() && j < 16; ++j) {
+            ++st.pos_offered[j];
+            if ((int) j < used - 1) ++st.pos_accepted[j];
+        }
+        if (on_round) on_round(st);
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
         x = o[used - 1];
         if (done) break;

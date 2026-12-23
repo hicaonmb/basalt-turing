@@ -466,6 +466,16 @@ Engine::~Engine() {
     cpu_share_destroy(cs_);
     cs_ = nullptr;
     cs_dev_ = nullptr;
+    if (spill_.size() == (size_t) NCARD) {
+        for (int c = 0; c < NCARD; ++c) {
+            cudaSetDevice(m_.cards[(size_t) c].dev);
+            for (SpillPool& sp : spill_[(size_t) c]) {
+                sp.slab.clear();
+                sp.free.clear();
+            }
+        }
+    }
+    spill_.clear();
     for (CardBuf* b : cb_) delete b;
 }
 

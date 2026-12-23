@@ -359,14 +359,15 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
 // expert's gate), top-10 per token by logit, weights the selected softmax renormalized; jobs: the distinct experts,
 // njobs[0] of them (njobs[1] is the block counter, left at zero). Output rows: pair t*TOPK+k (the shared expert's go to
 // T*TOPK+t). With an ExpertCache (model.hpp) the same last block also plans the layer's slots (the jobs' experts not
-// in a slot take one, CLOCK, the layer's tables updated) and writes list (1 + MAXT * TOPK ints: how many took a slot,
-// then their ids) for moe_cache's copy.
+// in a slot take one, CLOCK, the layer's tables updated) and writes list (how many took a slot, their ids, their
+// victims' old ids and their host buffers: see cache_plan, moe.cuh) for moe_cache's copy. hc: the host-visible mirror
+// of the host-copy tables, updated on a swap.
 // sh_gu (rows sh_rows < 4096): the shared expert's gate|up over the q8_1 rows sh_y into sh_out, in the same launch
 struct CpuCtl;
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
                   int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, unsigned char* miss = nullptr,
-                  CpuCtl* ctl = nullptr, int cpu_pct = 0);
+                  CpuCtl* ctl = nullptr, int cpu_pct = 0, CacheHost hc = {});
 // gu rows of 2*ffs: [gate | up] (A: per-expert stacked rows, stride sa). sh_down (Q4_K experts only): the shared
 // expert's swiglu of sh_gu ([T][2 * sh_ffs]) and down (N rows) into sh_out (row stride N), in the same launch
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
@@ -381,13 +382,14 @@ void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, 
 void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st);
 void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
 void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st);
-// a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed copied in from RAM to
-// their new slots by a grid of the SMs (wide 16-byte reads; the MoE kernels' own reads over the link are latency-bound).
-// With jobs, the plan runs here first, a launch of its own (when router_route did not plan)
-void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs = nullptr,
-               const int* njobs = nullptr);
-// pool p's listed experts (list: device, its count then the experts' ids, each with its slot in ec.slot_of already) from
-// their host copies into their slots, one kernel: the arena's fill
+// a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed moved between their
+// host buffers and their new slots by a grid of the SMs (wide 16-byte loads/stores; the MoE kernels' own reads over the
+// link are latency-bound). With jobs, the plan runs here first, a launch of its own (when router_route did not plan)
+void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, CacheHost hc, int* list, void* st,
+               const Job* jobs = nullptr, const int* njobs = nullptr);
+// pool p's listed experts (list: device, its count, the experts' ids, their victims' old ids (-1: copy only) and their
+// host buffers; each expert with its slot in ec.slot_of already): a victim's slot and its buffers are swapped, an
+// empty slot is copied into. One kernel: the arena's fill and the decode window's copies
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st, int blocks = 640);
 // FNX_DEC_SPLIT: the window's jobs split into the hit and miss lists (miss[j] = 1 for a job whose expert missed), with counts
 void split_jobs(const Job* gu, const Job* dn, const int* njobs, const unsigned char* miss, Job* gu_h, Job* dn_h, int* nj_h, Job* gu_m,

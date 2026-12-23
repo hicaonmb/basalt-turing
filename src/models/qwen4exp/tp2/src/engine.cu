@@ -285,7 +285,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->dense[T] = dalloc<Job>(1);
             ck(cudaMemcpy(b->dense[T], &j, sizeof j, cudaMemcpyHostToDevice), "dense job");
         }
-        if (w.ec.n_slots) b->cache_list = dalloc<int>(1 + P);
+        if (w.ec.n_slots) b->cache_list = dalloc<int>(2 + 6 * w.ec.n_slots);   // a pool's list: 2 + 6 * its slots
         ck(cudaStreamCreateWithFlags(&b->cp, cudaStreamNonBlocking), "stream");
         own_stream(b->cp);
         ck(cudaEventCreateWithFlags(&b->ev_plan, cudaEventDisableTiming), "event");
@@ -546,6 +546,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     } else {
         prefill_stages();
     }
+    spill_init();
     for (int c = 0; c < NCARD; ++c) {
         CardBuf* b = cb_[c];
         ck(cudaSetDevice(b->dev), "cudaSetDevice");
@@ -609,6 +610,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         }
     }
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "init sync"); }
+    release_slot_host_copies();
     lanes_.emplace_back();
     for (int i = m.arena ? arena_base_ : cb_[0]->n_pages; i-- > 0;) free_pages_.push_back(i);   // taken from the back: low pages first
     if (m.arena) {
@@ -668,8 +670,14 @@ void Engine::cpu_share_init() {
     cfg.d_type = d_type.data();
     cfg.gu_stride = gu_stride.data();
     cfg.d_stride = d_stride.data();
-    cfg.host_gu = (const uint8_t* const*) w.ec_host_gu.data();
-    cfg.host_dn = (const uint8_t* const*) w.ec_host_dn.data();
+    if (!m_.hcache[0].host_gu) return;   // no live host-copy mirror: off
+    cfg.host_gu = m_.hcache[0].host_gu;
+    cfg.host_dn = m_.hcache[0].host_dn;
+    // layers whose experts are all in VRAM slots never publish a plan: the CPU share skips their wait
+    std::vector<unsigned char> layer_live((size_t) NL, 1);
+    for (int l = 0; l < NL; ++l)
+        if (w.ec.arena_full && w.ec.pool_of[l] != w.ec.arena_pool) layer_live[(size_t) l] = 0;
+    cfg.layer_live = layer_live.data();
     cfg.workers = (int) env_int("FNX_CPU_WORKERS", 0);
     cfg.cpu_pct = (int) pct;
     cs_ = cpu_share_create(cfg);
@@ -706,6 +714,225 @@ size_t Engine::arena_slot_off(int c) const {
     return ((size_t) arena_base_ * kvp_page(c) * sizeof(uint16_t) + 255) & ~(size_t) 255;
 }
 
+// the spill slabs (see engine.hpp): page-locked mapped buffers of one expert matrix's size, taken whole
+char* Engine::SlabAlloc::alloc() {
+    for (Slab& s : slabs) {
+        if (!s.free.empty()) { const int i = s.free.back(); s.free.pop_back(); return s.p + (size_t) i * unit; }
+        if (s.next < s.cap) return s.p + (size_t) s.next++ * unit;
+    }
+    if (!unit) throw std::runtime_error("spill slab: unit size 0");
+    const size_t want = std::max<size_t>(64u << 20, unit * 8);
+    const int cap = (int) std::max<size_t>(1, want / unit);
+    void* hp = nullptr;
+    const cudaError_t err = cudaHostAlloc(&hp, (size_t) cap * unit, cudaHostAllocMapped);
+    if (err != cudaSuccess)
+        throw std::runtime_error("spill slab: " + std::to_string(((size_t) cap * unit) >> 20) + " MiB of page-locked host memory: " +
+                                 cudaGetErrorString(err));
+    void* dp = nullptr;
+    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || dp != hp) {
+        cudaGetLastError();
+        cudaFreeHost(hp);
+        throw std::runtime_error("spill slab: the host buffers need unified addressing (their host and device pointers differ)");
+    }
+    Slab s;
+    s.p = (char*) hp;
+    s.cap = cap;
+    s.next = 1;
+    slabs.push_back(s);
+    return s.p;
+}
+
+bool Engine::SlabAlloc::owns(const char* p) const {
+    for (const Slab& s : slabs)
+        if (p >= s.p && p < s.p + (size_t) s.cap * unit) return true;
+    return false;
+}
+
+void Engine::SlabAlloc::release(char* p) {
+    if (!p) return;
+    for (Slab& s : slabs) {
+        if (p < s.p || p >= s.p + (size_t) s.cap * unit) continue;
+        s.free.push_back((int) ((p - s.p) / unit));   // kept page-locked for the next borrow (the standby copy)
+        return;
+    }
+}
+
+void Engine::SlabAlloc::clear() {
+    for (Slab& s : slabs)
+        if (s.p) cudaFreeHost(s.p);
+    slabs.clear();
+}
+
+void Engine::spill_init() {
+    spill_.resize(NCARD);
+    for (int c = 0; c < NCARD; ++c) {
+        spill_[(size_t) c].resize(EC_POOLS);
+        const ExpertCache& ec = m_.cards[(size_t) c].ec;
+        if (!ec.n_slots) continue;
+        for (int p = 0; p < ec.n_pools; ++p) spill_[(size_t) c][(size_t) p].slab.unit = ec.slot_bytes[p];
+    }
+}
+
+// a buffer pair for one expert of pool p: gate|up and down, the loader's blocks or a fresh slab buffer
+std::pair<char*, char*> Engine::spill_alloc(int c, int p) {
+    SpillPool& sp = spill_[(size_t) c][(size_t) p];
+    if (!sp.free.empty()) {
+        const auto r = sp.free.back();
+        sp.free.pop_back();
+        return r;
+    }
+    char* b = sp.slab.alloc();
+    return {b, b + m_.cards[(size_t) c].ec.dn_off[p]};
+}
+
+void Engine::spill_free(int c, int p, char* gu, char* dn) {
+    if (!gu || !dn) return;
+    SpillPool& sp = spill_[(size_t) c][(size_t) p];
+    if (sp.slab.owns(gu)) sp.slab.release(gu);
+    else sp.free.push_back({gu, dn});   // the loader's block buffer: kept for a later spill
+}
+
+// card idle: the owners of the arena pool's slots [lo, hi) (pool-local indices) that have no host copy get one in
+// RAM, the slot's data copied out; the device host-copy table is uploaded for the kernels that follow
+void Engine::spill_slots(int c, int lo, int hi) {
+    const CardW& w = m_.cards[(size_t) c];
+    const ExpertCache& ec = w.ec;
+    const int p = ec.arena_pool, s0 = ec.s0[p];
+    if (p < 0 || lo >= hi) return;
+    ck(cudaSetDevice(w.dev), "set");
+    std::vector<int> owner((size_t) (hi - lo));
+    ck(cudaMemcpy(owner.data(), ec.owner + s0 + lo, owner.size() * sizeof(int), cudaMemcpyDeviceToHost), "spill: owners");
+    cudaStream_t st = (cudaStream_t) cb_[(size_t) c]->st;
+    bool changed = false, copied = false;
+    for (int k = 0; k < hi - lo; ++k) {
+        const int o = owner[(size_t) k];
+        if (o < 0 || m_.host_gu(c, (size_t) o) != nullptr) continue;
+        const int l = o / NEXP, q = ec.pool_of[l];
+        const auto b = spill_alloc(c, q);
+        char* at = ec.pool[p] + (size_t) (lo + k) * ec.slot_bytes[p];
+        if (b.second == b.first + ec.dn_off[p])   // a slab buffer: gate|up and down are one contiguous run
+            ck(cudaMemcpyAsync(b.first, at, ec.slot_bytes[p], cudaMemcpyDefault, st), "spill: slot");
+        else {
+            ck(cudaMemcpyAsync(b.first, at, ec.dn_off[p], cudaMemcpyDefault, st), "spill: gu");
+            ck(cudaMemcpyAsync(b.second, at + ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p], cudaMemcpyDefault, st), "spill: dn");
+        }
+        copied = true;
+        m_.set_host_copy(c, (size_t) o, b.first, b.second);
+        changed = true;
+    }
+    if (copied) ck(cudaStreamSynchronize(st), "spill: sync");
+    if (changed) m_.upload_host_tables(c);
+}
+
+// an in-engine image encode's device region: the arena pool's coldest tail slots, their owners given host copies in
+// RAM first (the card idle: the server sends ENC between requests). The encoder attaches its weights and work buffers
+// to this region; vision_return gives the slots back and refills them from RAM (the spill buffers go back to the slabs).
+Engine::VisLoan Engine::vision_borrow(size_t bytes, std::string& err) {
+    VisLoan l;
+    if (NCARD != 1) { err = "the in-engine image encoder runs on a single-card engine"; return l; }
+    CardW& w = m_.cards[0];
+    ExpertCache& ec = w.ec;
+    const int p = ec.arena_pool;
+    if (p < 0 || !ec.n_slots || !ec.pool[p]) { err = "no expert slots to borrow for the image encoder"; return l; }
+    ck(cudaSetDevice(w.dev), "set");
+    ck(cudaDeviceSynchronize(), "vision: sync");
+    const size_t sb = ec.slot_bytes[p];
+    const int k = (int) ((bytes + sb - 1) / sb);
+    int lent = 0;   // ec.lent is the device copy the kernels update
+    ck(cudaMemcpy(&lent, ec.lent + p, sizeof(int), cudaMemcpyDeviceToHost), "vision: lent");
+    const int n = ec.n[p], free_slots = n - lent - EXPERT_WINDOW_SLOTS;
+    if (k > free_slots) {
+        err = "the image encoder needs " + std::to_string((bytes + (1 << 20) - 1) >> 20) + " MiB of expert slots (" + std::to_string(k) +
+              "), only " + std::to_string(free_slots) + " are free";
+        return l;
+    }
+    const int a = n - k, b = n;
+    spill_slots(0, a, b);
+    arena_tail(ec, a, b, cb_[0]->st);
+    ck(cudaStreamSynchronize(cb_[0]->st), "vision: borrow slots");
+    l.lo = a;
+    l.hi = b;
+    l.base = ec.pool[p] + (size_t) a * sb;
+    l.bytes = (size_t) k * sb;
+    return l;
+}
+
+void Engine::vision_return(const VisLoan& loan) {
+    if (!loan.base) return;
+    CardW& w = m_.cards[0];
+    ExpertCache& ec = w.ec;
+    ck(cudaSetDevice(w.dev), "set");
+    ck(cudaDeviceSynchronize(), "vision: return sync");
+    arena_tail(ec, loan.hi, loan.lo, cb_[0]->st);
+    ck(cudaStreamSynchronize(cb_[0]->st), "vision: return slots");
+    arena_refill(0, loan.hi, loan.lo);
+}
+
+// after the arena's slots are filled: a resident expert's home is its VRAM slot, so its host copy is freed; a resident
+// expert that ended up in RAM (VRAM was short: the final residency plan moved it) moves to a compact buffer from the
+// spill slabs; the mirror becomes the live table
+void Engine::release_slot_host_copies() {
+    for (int c = 0; c < NCARD; ++c) {
+        CardW& w = m_.cards[(size_t) c];
+        if (!w.ec.n_slots || w.ec_host_gu.size() != (size_t) NL * NEXP) continue;
+        ck(cudaSetDevice(w.dev), "set");
+        ck(cudaDeviceSynchronize(), "release: sync");
+        const ExpertCache& ec = w.ec;
+        std::vector<int> slot_of((size_t) NL * NEXP);
+        ck(cudaMemcpy(slot_of.data(), ec.slot_of, slot_of.size() * sizeof(int), cudaMemcpyDeviceToHost), "release: slots");
+        size_t freed = 0, kept = 0, moved = 0;
+        for (int l = 0; l < NL; ++l) {
+            Model::LayerHost& lh = m_.layer_host[(size_t) c][(size_t) l];
+            const size_t gs = lh.gu_stride, ds = lh.dn_stride;
+            const int q = ec.pool_of[l];
+            for (int e = 0; e < NEXP; ++e) {
+                const size_t i = (size_t) l * NEXP + e;
+                if (slot_of[i] >= 0) {   // in a VRAM slot: no host copy
+                    m_.set_host_copy(c, i, nullptr, nullptr);
+                    continue;
+                }
+                const char* pg = w.ec_host_gu[i];
+                const char* pd = w.ec_host_dn[i];
+                const bool in_r = lh.r_gu.p && pg >= lh.r_gu.p && pg < lh.r_gu.p + lh.r_gu.bytes;
+                if (in_r) {   // resident at load, now in RAM: move it to a compact buffer
+                    const auto b = spill_alloc(c, q);
+                    std::memcpy(b.first, pg, gs);
+                    std::memcpy(b.second, pd, ds);
+                    m_.set_host_copy(c, i, b.first, b.second);
+                    ++moved;
+                } else {
+                    m_.set_host_copy(c, i, pg, pd);
+                    ++kept;
+                }
+            }
+            if (lh.r_gu.p) {
+                freed += lh.r_gu.bytes + lh.r_dn.bytes;
+                ck(cudaFreeHost(lh.r_gu.p), "release: R block");
+                ck(cudaFreeHost(lh.r_dn.p), "release: R block");
+                lh.r_gu = Model::HostBlock{};
+                lh.r_dn = Model::HostBlock{};
+            }
+        }
+        w.ec_host_gu.assign(m_.hcache[(size_t) c].host_gu, m_.hcache[(size_t) c].host_gu + (size_t) NL * NEXP);
+        w.ec_host_dn.assign(m_.hcache[(size_t) c].host_dn, m_.hcache[(size_t) c].host_dn + (size_t) NL * NEXP);
+        m_.upload_host_tables(c);
+        // the RAM experts' pointers in the MoE tables follow (a moved expert's old buffer is gone)
+        {
+            const size_t n = (size_t) NL * NEXP;
+            std::vector<const char*> epg(n), epd(n);
+            ck(cudaMemcpy(epg.data(), ec.ep_gu, n * sizeof(char*), cudaMemcpyDeviceToHost), "release: ep");
+            ck(cudaMemcpy(epd.data(), ec.ep_dn, n * sizeof(char*), cudaMemcpyDeviceToHost), "release: ep");
+            for (size_t i = 0; i < n; ++i)
+                if (slot_of[i] < 0) epg[i] = m_.host_gu(c, i), epd[i] = m_.host_dn(c, i);
+            ck(cudaMemcpy(ec.ep_gu, epg.data(), n * sizeof(char*), cudaMemcpyHostToDevice), "release: ep");
+            ck(cudaMemcpy(ec.ep_dn, epd.data(), n * sizeof(char*), cudaMemcpyHostToDevice), "release: ep");
+        }
+        w.host_bytes -= std::min(w.host_bytes, freed);
+        std::fprintf(stderr, "fnx: card %d: released %.2f GiB of resident experts' host copies (%zu moved to RAM buffers, %zu kept in RAM)\n",
+                     c, (double) freed / (1ull << 30), moved, kept);
+    }
+}
+
 // the arena pool as loaded: the slot tables back to the model's first assignment (an earlier engine in this process
 // lent, reclaimed and replaced slots), every expert of the pool's layers at its host copy, then each slot's expert
 // copied in from it
@@ -734,18 +961,25 @@ void Engine::arena_fill(int c, cudaStream_t st) {
         if (ec.pool_of[l] == p)
             for (int e = 0; e < NEXP; ++e) {
                 const size_t i = (size_t) l * NEXP + e;
-                epg[i] = w.ec_host_gu[i];
-                epd[i] = w.ec_host_dn[i];
+                epg[i] = m_.host_gu(c, i);
+                epd[i] = m_.host_dn(c, i);
             }
-    // the slots' experts in one kernel reading their host copies (a copy call each ran the cards one after another)
-    std::vector<int> list{n};
-    for (int s = 0; s < ec.n[p]; ++s) {
+    // the slots' experts in one kernel reading their host copies (a copy call each ran the cards one after another);
+    // the list: count, ids, old owners (-1: an empty slot, copy only), then the host buffers (gu, dn)
+    std::vector<int> list((size_t) (2 + 6 * n), 0);
+    std::vector<const char*> bpv((size_t) 2 * n);
+    list[0] = n;
+    for (int s = 0; s < n; ++s) {
         const int i = owner[(size_t) s];
         char* at = ec.pool[p] + (size_t) s * ec.slot_bytes[p];
         epg[(size_t) i] = at;
         epd[(size_t) i] = at + ec.dn_off[p];
-        list.push_back(i);
+        list[1 + s] = i;
+        list[1 + n + s] = -1;
+        bpv[(size_t) s] = m_.host_gu(c, (size_t) i);
+        bpv[(size_t) (n + s)] = m_.host_dn(c, (size_t) i);
     }
+    std::memcpy(list.data() + 2 + 2 * n, bpv.data(), bpv.size() * sizeof(const char*));
     int* dlist = dalloc<int>(list.size());
     ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fill list");
     cache_copy(ec, p, dlist, st);
@@ -777,13 +1011,16 @@ void Engine::arena_refill(int c, int from, int to) {
     ExpertCache& ec = m_.cards[c].ec;
     const CardW& w = m_.cards[c];
     const int p = ec.arena_pool, s0 = ec.s0[p];
+    ck(cudaSetDevice(w.dev), "set");
     std::vector<int> slot_of((size_t) NL * NEXP);
     ck(cudaMemcpy(slot_of.data(), ec.slot_of, slot_of.size() * sizeof(int), cudaMemcpyDeviceToHost), "arena: slots");
-    std::vector<int> out;   // the pool's experts not in a slot
+    std::vector<int> out;   // the pool's experts not in a slot (with a host copy)
     for (int l = 0; l < NL; ++l)
         if (ec.pool_of[l] == p)
-            for (int e = 0; e < NEXP; ++e)
-                if (slot_of[(size_t) l * NEXP + e] < 0) out.push_back(l * NEXP + e);
+            for (int e = 0; e < NEXP; ++e) {
+                const size_t i = (size_t) l * NEXP + e;
+                if (slot_of[i] < 0 && m_.host_gu(c, i) != nullptr) out.push_back((int) i);
+            }
     std::stable_sort(out.begin(), out.end(), [&](int a, int b) { return m_.score[(size_t) a] > m_.score[(size_t) b]; });
     if (ec.arena_full && to == 0 && (int) out.size() > from)
         throw std::runtime_error("arena: " + std::to_string(out.size()) + " experts out of a slot, " + std::to_string(from) + " slots to take them");
@@ -792,21 +1029,32 @@ void Engine::arena_refill(int c, int from, int to) {
     std::vector<const char*> epg((size_t) NL * NEXP), epd(epg.size());
     ck(cudaMemcpy(epg.data(), ec.ep_gu, epg.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
     ck(cudaMemcpy(epd.data(), ec.ep_dn, epd.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
+    cudaStream_t st = (cudaStream_t) cb_[(size_t) c]->st;
     for (int k = 0; k < n; ++k) {
         const int i = out[(size_t) k], s = to + k;
-        const LayerW& L = w.L[(size_t) (i / NEXP)];
+        const int l = i / NEXP, q = ec.pool_of[l];
+        const char* bg = m_.host_gu(c, (size_t) i);
+        const char* bd = m_.host_dn(c, (size_t) i);
         char* at = ec.pool[p] + (size_t) s * ec.slot_bytes[p];
-        ck(cudaMemcpy(at, w.ec_host_gu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "arena: refill");
-        ck(cudaMemcpy(at + ec.dn_off[p], w.ec_host_dn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), "arena: refill");
+        if (bd == bg + ec.dn_off[p])
+            ck(cudaMemcpyAsync(at, bg, ec.slot_bytes[p], cudaMemcpyDefault, st), "arena: refill slot");
+        else {
+            ck(cudaMemcpyAsync(at, bg, ec.dn_off[p], cudaMemcpyDefault, st), "arena: refill gu");
+            ck(cudaMemcpyAsync(at + ec.dn_off[p], bd, ec.slot_bytes[p] - ec.dn_off[p], cudaMemcpyDefault, st), "arena: refill dn");
+        }
         epg[(size_t) i] = at;
         epd[(size_t) i] = at + ec.dn_off[p];
         slot_of[(size_t) i] = s0 + s;
         owner[(size_t) k] = i;
+        m_.set_host_copy(c, (size_t) i, nullptr, nullptr);
+        spill_free(c, q, const_cast<char*>(bg), const_cast<char*>(bd));
     }
+    if (n > 0) ck(cudaStreamSynchronize(st), "arena: refill sync");
     ck(cudaMemcpy(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
     ck(cudaMemcpy(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
     ck(cudaMemcpy(ec.slot_of, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: slots");
     ck(cudaMemcpy(ec.owner + s0 + to, owner.data(), owner.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: owners");
+    m_.upload_host_tables(c);
 }
 
 // lending: the slots' experts to RAM (their tables first), then K/V may write there; giving back: the pages are free,
@@ -823,6 +1071,7 @@ void Engine::arena_set(int w) {
         ck(cudaDeviceSynchronize(), "arena: cards idle");
         const int from = arena_slots_for(c, arena_w_), to = arena_slots_for(c, w);
         if (to > ec.n[ec.arena_pool] - EXPERT_WINDOW_SLOTS) throw std::runtime_error("arena: card " + std::to_string(c) + " would keep too few slots");
+        if (to > from) spill_slots(c, from, to);   // the lent slots' experts (no host copy) go to RAM first
         arena_slots(ec, from, to, b.st);
         ck(cudaStreamSynchronize(b.st), "arena: slots");
         if (to < from) arena_refill(c, from, to);
@@ -1192,9 +1441,11 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         ck(cudaEventRecord(b.join, b.st2), "join");
     }
     const int lyr = (int) (&L - w.L.data());
+    const int card = (int) (&w - m_.cards.data());
     // experts in RAM: the router's last block plans this window's slots (the prefetch probe scores the picks against
-    // the slots as they were, so with it the plan runs after, in moe_cache)
-    const bool live = cache_live() && lyr >= 0 && lyr < NL;
+    // the slots as they were, so with it the plan runs after, in moe_cache). A layer whose experts are all in VRAM
+    // slots (the arena model's non-arena pools, which are never lent) skips the plan and the copy outright
+    const bool live = cache_live() && lyr >= 0 && lyr < NL && !(w.ec.arena_full && w.ec.pool_of[lyr] != w.ec.arena_pool);
     const bool plan_in_router = live && !b.probe_cnt;
     // FNX_DEC_SPLIT (default on): the missed experts' copies run on cp while the hit experts' MoE runs on st; the miss
     // jobs then run after the copies land. FNX_CPU_SHARE (cpu_on): part of the misses are computed on the host from the
@@ -1205,7 +1456,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (cpu_on) cpu_act_copy(b.mixed, cs_dev_->act[lyr & 1], T * N, b.st);
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, plan_in_router ? b.job_miss : nullptr,
-                 cpu_on ? cs_dev_ : nullptr, cpu_pct_);
+                 cpu_on ? cs_dev_ : nullptr, cpu_pct_, m_.cache_host(card));
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
         if (b.route_trace) fnx::route_trace(b.topi, P, l, b.route_trace, b.route_trace_len, b.route_trace_cap, b.st);
@@ -1219,7 +1470,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             }
         }
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
-        if (live && !use_split) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
+        if (live && !use_split) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, m_.cache_host(card), b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
     }
     if (use_split) {
         static const int copy_blocks = (int) env_int("FNX_DEC_COPY_BLOCKS", 16);

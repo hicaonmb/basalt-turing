@@ -71,6 +71,8 @@ public:
     // attached it reads the rows too, each paired with the token after it (`after`: the one after the last row)
     void prefill(const std::vector<int>& tokens, int after = -1);
     std::function<void(int)> on_prefill_chunk;   // after each chunk of prefill(): the rows read so far
+    // while a prompt pass runs: its rows read so far (estimated from the layers finished), for a live progress line
+    std::function<void(int)> on_prefill_layer;
     // at most `rows` prompt rows to a pass (0: the engine's own, FNX_PF_PASS chunks). The server asks for 8192 while other requests decode: they run a window between
     // two passes, so a pass is how long they wait
     void set_pass_rows(int rows) { pass_rows_ = rows; }   // 0: no limit
@@ -170,6 +172,11 @@ public:
     void arena_reclaim(double hold_s = 30.0);
     void arena_churn();   // FNX_ARENA_CHURN=1: a lend and a give-back before every window (a test)
     std::vector<int> arena_lent() const;
+    // an in-engine image encode's device region: the arena pool's coldest tail slots, borrowed while the card is idle
+    // (their owners given host copies in RAM first; given back and refilled after the encode)
+    struct VisLoan { void* base = nullptr; size_t bytes = 0; int lo = 0, hi = 0; };
+    VisLoan vision_borrow(size_t bytes, std::string& err);
+    void vision_return(const VisLoan& loan);
     int lane_pos(int i) const { return i == cur_ ? pos_ : lanes_[(size_t) i].pos; }
     int lane_pages(int i) const { return (int) lanes_[(size_t) i].pages.size(); }   // its K/V pages (not its block)
     // one window over several lanes (distinct, at most MAXT, one token each): the greedy next token per row, and each
@@ -284,6 +291,31 @@ private:
     void arena_set(int w);                  // the K/V pool's top to w pages: slots lent or given back on every card
     void arena_refill(int c, int from, int to);   // card c's slots [to, from), given back, filled again (hottest missing first)
     int arena_slots_for(int c, int w) const;   // the arena pool's slots card c lends for a top of w pages
+    // the host copies the engine makes at run time (KV lending, the prompt stages' borrow, the resident host copies
+    // moved to RAM when the arena was filled): page-locked mapped buffers the size of one slot (gate|up then down, as
+    // the slot holds them), in slabs per card and pool; a released buffer is recycled, and a slab with none in use is
+    // returned to the system
+    struct SlabAlloc {
+        size_t unit = 0;
+        struct Slab { char* p = nullptr; int cap = 0, next = 0; std::vector<int> free; };
+        std::vector<Slab> slabs;
+        char* alloc();
+        bool owns(const char* p) const;
+        void release(char* p);
+        void clear();   // frees the slabs (the engine is being destroyed)
+    };
+    // a pool's RAM buffers: the loader's own (the nonresident experts' blocks) come back through the free list when a
+    // refill moves an expert into a slot; the slabs cover the rest and go back to the system once fully free
+    struct SpillPool {
+        SlabAlloc slab;
+        std::vector<std::pair<char*, char*>> free;   // (gate|up, down) buffers of this pool's sizes
+    };
+    std::vector<std::vector<SpillPool>> spill_;   // [NCARD][EC_POOLS]
+    void spill_init();
+    std::pair<char*, char*> spill_alloc(int c, int p);
+    void spill_free(int c, int p, char* gu, char* dn);
+    void spill_slots(int c, int lo, int hi);   // the arena pool's slots [lo, hi) owners to RAM (card idle), table uploaded
+    void release_slot_host_copies();           // after arena_fill: the resident experts' host copies freed
     void ensure_pages(int n_pos);   // the current lane's pages cover positions 0 .. n_pos - 1
     void ensure_pages_of(int lane, int n_pos);
     void release_pages();

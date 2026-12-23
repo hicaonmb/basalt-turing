@@ -133,6 +133,24 @@ the MTP drafter and n-gram lookup are.
 
 `conversation-cache-slots N` caps the parked conversations (least recently used evicted first) next to
 `conversation-cache-mib`, and `--conversation-cache-slots` is passed through by `tools/tp2_engine.py`.
+With a cache configured the engine prints `CONV parked=N bytes=N evictions=N refused=N restores=N restored_total=N
+restore_total_ms=X [restored=N restored_ms=X]` after `READY` and whenever a conversation is parked, restored or
+evicted (the bracketed fields only on a restore), and `INFO` carries `conversation_cache_slots=N`; the server's state
+stream and monitor read these for the conversation-cache panel.
+
+### Suffix lookup drafter
+
+When `--lookup N` is non-zero (default 15) the engine indexes the context in a 5-gram hash table (up to 16 recent
+positions per 5-gram) and drafts the continuation of the longest backward match (up to 64 tokens, at least 5).
+A 5-gram key disambiguates near-identical code blocks, and a per-match-length, per-position acceptance model
+(initialised at 0.75/0.88/0.93/0.96 for matches under 6 / 12 / 24 / 24+ tokens) compares the lookup's expected
+tokens per millisecond with the MTP chain's calibrated window cost; the lookup is used only when it wins and its
+drafts are still verified greedily.  `FNX_LOOKUP_V2=0` restores the previous nearest-match lookup, and
+`FNX_LOOKUP_MAXK`, `FNX_LOOKUP_MARGIN`, `FNX_DRAFT_BASE_MS` / `FNX_DRAFT_ROWCOST_MS` tune the policy.  Measured on
+one RTX 2080 Ti (Qwen4 IQ3_S, q8 KV, 262144 context, `spec 8`, `lookup 15`): a 9.5K-token code-rewrite request
+generated 6000 tokens at 277.6 tok/s (old lookup 244.3), the same rewrite with a 31K-token context at 258.1 tok/s
+(old 240.8), a verbatim repeat at 355.9 tok/s, while fresh-text decode stayed at 134.5 zh / 186.6 en / 180.6
+dev-server / 173.6 code tok/s (before 133.6 / 187.3 / 182.4 / 172.7) and prefill remained ~3.6K tok/s at 9.5K-31K.
 
 ### Expert cache without RAM copies
 

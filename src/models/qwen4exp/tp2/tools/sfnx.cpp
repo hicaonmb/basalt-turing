@@ -744,6 +744,9 @@ struct Server {
         cache = std::make_shared<fnx::ConvCache>();
         cache->budget = (size_t) a.cache_mib << 20;
         cache->max_convs = (size_t) a.cache_slots;
+        cache->on_change = [this](const fnx::CacheStats&, int restored_tokens, double restored_ms) {
+            emit_conv(restored_tokens, restored_ms);
+        };
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
@@ -769,6 +772,31 @@ struct Server {
         for (const Slot& s : slots)
             if (s.decoding || s.paused) return true;
         return false;
+    }
+
+    // the conversation cache's figures for the server (CONV parked=N bytes=N evictions=N refused=N [restored=N restored_ms=X])
+    void emit_conv(int restored_tokens = -1, double restored_ms = 0.0) {
+        if (!cache) return;
+        fnx::CacheStats cs;
+        size_t live_extra = 0;
+        bool first = true;
+        for (const Slot& s : slots) {
+            if (!s.sess) continue;
+            const fnx::CacheStats t = s.sess->cache_stats();
+            if (first) {
+                cs = t;
+                first = false;
+            } else {
+                live_extra += s.sess->live_bytes();
+            }
+        }
+        char buf[320];
+        int n = std::snprintf(buf, sizeof buf, "CONV parked=%d bytes=%zu evictions=%ld refused=%ld restores=%ld restored_total=%ld restore_total_ms=%.1f",
+                              cs.parked, cs.bytes + live_extra, cs.evictions, cs.refused, cs.restores, cs.restored_tokens,
+                              cs.restored_ms_total);
+        if (restored_tokens >= 0)
+            n += std::snprintf(buf + n, sizeof buf - (size_t) n, " restored=%d restored_ms=%.1f", restored_tokens, restored_ms);
+        say(buf);
     }
 
     // the K/V pool is out of pages for every decoding lane and no idle lane can give any: the most recently admitted
@@ -1764,11 +1792,13 @@ int main(int argc, char** argv) {
             ram_mib = std::to_string(ram_bytes >> 20);
         }
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
+            " conversation_cache_slots=" + std::to_string(a.cache_slots) +
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") + " cards=" + cards_fact +
             " ram_experts_mib=" + ram_mib + " spill_experts=0 spill_total=" + std::to_string(fnx::NL * fnx::NEXP) +
             " spill_bytes=0");
         if (a.vision) say("VIDEO off the tp2 engine encodes images only");
         say("READY " + std::to_string(a.max_ctx) + " stop");
+        srv.emit_conv();
         in.prompt_slots = a.batch;
         in.respond = [](const std::string& line) { say(line); };
         std::thread reader([&] { in.run(); });

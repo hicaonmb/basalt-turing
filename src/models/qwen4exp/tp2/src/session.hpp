@@ -77,6 +77,7 @@ struct GenStats {
 struct ReadHints {
     int keep = -1;       // keep=N: a checkpoint where the trailing late notes start
     bool cache = true;   // ckpt=0: a one-off request (no checkpoints, nothing parked for it)
+    int reply = -1;      // reply=N: the ids past N are the reply this request continues, so no checkpoint inside them
     std::vector<Engine::Image> images;   // the prompt's images (Engine::set_images), their rows alive through the read
 };
 

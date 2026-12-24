@@ -24,6 +24,7 @@
 #   MAX_CONTEXT=1048576
 #   BATCH=1            server batch slots (default 1; grammar is enforced in batch slots too)
 #   PORT=8095          API port
+#   HOST=127.0.0.1     API bind address (0.0.0.0 serves the whole LAN)
 #   GPUS=0,1           TP2 cards
 #   CONV_CACHE_MIB=4096
 #   CACHE              config, logs and packs (default: $HOME/.cache/basalt)
@@ -35,6 +36,7 @@
 #   PRESENCE_PENALTY=0.0        server default presence_penalty
 #   REPEAT_PENALTY=1.05         server default repetition_penalty (1 = off)
 #   FNX_L39_ZERO_HEADS=1  zero blk.39.attn_output heads 9 & 12 at load to curb 180K+ thinking loops (0 = off)
+#   PF_PASS            prompt chunks a pass; unset lets the engine pick from the cards' free VRAM
 #
 set -euo pipefail
 
@@ -74,6 +76,7 @@ DRAFT_VOCAB="${DRAFT_VOCAB:-$MTP_DIR/draft_vocab.bin}"
 EXPERT_PROFILE="${EXPERT_PROFILE:-$BASE/expert-profile-q4lite-uniform-raw.bin}"
 
 PORT="${PORT:-8095}"
+HOST="${HOST:-127.0.0.1}"
 GPUS="${GPUS:-0,1}"
 MAX_CONTEXT="${MAX_CONTEXT:-1048576}"
 # Up to the K/V pool's own pages, all routed experts fit in VRAM. Longer contexts reserve a
@@ -100,7 +103,11 @@ REPEAT_PENALTY="${REPEAT_PENALTY:-1.05}"
 
 # NVLink P2P and prefill tuning defaults
 EXPERT_RAM_GIB="${EXPERT_RAM_GIB:-$DEF_EXPERT_RAM_GIB}"
-PF_PASS="${PF_PASS:-4}"
+# The prompt path's chunk and pass, left unset: the engine sizes them from the cards' free VRAM after the weights and
+# the arena (engine.cu's pf_pick). A value given here is used as is, and the largest (8192 rows x 4 chunks) holds 4 GiB
+# a card, which two 22 GB cards do not have to spare: cuBLAS then has ~280 MiB to place its workspace in and a prompt
+# GEMM can fail with CUBLAS_STATUS_EXECUTION_FAILED, which ends the engine.
+PF_PASS="${PF_PASS:-}"
 PF_HCSPLIT_F16="${PF_HCSPLIT_F16:-1}"
 PFX_ATTN_I8="${PFX_ATTN_I8:-1}"
 SKIP_BAR1_CHECK="${SKIP_BAR1_CHECK:-1}"
@@ -213,21 +220,24 @@ launch_server() {
     mkdir -p "$(dirname "$ENGINE_LOG")"
     : > "$ENGINE_LOG"
     cd "$BASALT"
-    nohup env \
-        BASALT_TP2_BIN="$ENGINE" \
-        BASALT_TP2_GRAMMAR="$GRAMMAR" \
-        FNX_SKIP_BAR1_CHECK="$SKIP_BAR1_CHECK" \
-        FNX_EXPERT_RAM_GIB="$EXPERT_RAM_GIB" \
-        FNX_PF_PASS="$PF_PASS" \
-        FNX_PF_HCSPLIT_F16="$PF_HCSPLIT_F16" \
-        FNX_PFX_ATTN_I8="$PFX_ATTN_I8" \
-        FNX_MTP_EXPERTS="$MTP_EXPERTS" \
-        FNX_EXPERT_PROFILE="$EXPERT_PROFILE" \
-        FNX_L39_ZERO_HEADS="$L39_ZERO_HEADS" \
+    # FNX_PF_PASS only when given: unset leaves the prompt path's chunk and pass to the engine's own pick
+    local env_args=(
+        BASALT_TP2_BIN="$ENGINE"
+        BASALT_TP2_GRAMMAR="$GRAMMAR"
+        FNX_SKIP_BAR1_CHECK="$SKIP_BAR1_CHECK"
+        FNX_EXPERT_RAM_GIB="$EXPERT_RAM_GIB"
+        FNX_PF_HCSPLIT_F16="$PF_HCSPLIT_F16"
+        FNX_PFX_ATTN_I8="$PFX_ATTN_I8"
+        FNX_MTP_EXPERTS="$MTP_EXPERTS"
+        FNX_EXPERT_PROFILE="$EXPERT_PROFILE"
+        FNX_L39_ZERO_HEADS="$L39_ZERO_HEADS"
+    )
+    if [ -n "$PF_PASS" ]; then env_args+=("FNX_PF_PASS=$PF_PASS"); fi
+    nohup env "${env_args[@]}" \
         "$PY" -m serve.server \
         --engine-bin "$ENGINE_SHIM" \
         --config "$CONFIG" \
-        --host 127.0.0.1 \
+        --host "$HOST" \
         --port "$PORT" \
         --thinking-loop-coverage "$THINKING_LOOP_COVERAGE" \
         --temperature "$TEMPERATURE" \
@@ -247,7 +257,7 @@ wait_ready_status() {
         if [ -n "$status" ]; then
             loaded="$("$PY" -c 'import json,sys; print(json.load(sys.stdin).get("loaded"))' <<<"$status" 2>/dev/null || true)"
             if [ "$loaded" = "True" ]; then
-                echo "basalt_qwen4-tp2-nvlink: ready at http://127.0.0.1:$PORT/v1  (pid $(cat "$PIDFILE"))"
+                echo "basalt_qwen4-tp2-nvlink: ready at http://$HOST:$PORT/v1  (pid $(cat "$PIDFILE"))"
                 return 0
             fi
         fi

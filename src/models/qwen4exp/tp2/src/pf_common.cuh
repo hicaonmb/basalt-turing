@@ -416,7 +416,7 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
             case PfRingOp::PACK:
                 if (rows(o.part) > 0)
                     k_pfr_pack<<<grid_for((size_t) rows(o.part) * N / 2), 256, 0, s>>>((const float2*) (x + (size_t) r0(o.part) * N),
-                                                                                       rows(o.part) * N / 2, (__half2*) r.send, err);
+                                                                                       rows(o.part) * N / 2, (__half2*) r.send[set], err);
                 break;
             case PfRingOp::ADD:
                 // the slot that arrived in host memory goes to device memory on the copy engine (asynchronous, beside the next chunk's
@@ -429,9 +429,9 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
                         k_pfr_cmp<<<grid_for((size_t) rows(o.part) * N / 8), 256, 0, s>>>((const uint4*) r.din[o.hop][set], (const uint4*) r.in[o.hop][set],
                                                                                           (size_t) rows(o.part) * N / 8, g, 0, rows(o.part), err);
                 }
-                add(r.dma ? r.din[o.hop][set] : r.in[o.hop][set], o.part, o.fin ? own_ag + (size_t) r0(o.part) * N : r.send);
+                add(r.dma ? r.din[o.hop][set] : r.in[o.hop][set], o.part, o.fin ? own_ag + (size_t) r0(o.part) * N : r.send[set]);
                 break;
-            case PfRingOp::SEND: copy(r.nin[o.hop][set], r.send, rows(o.part)); break;
+            case PfRingOp::SEND: copy(r.nin[o.hop][set], r.send[set], rows(o.part)); break;
             case PfRingOp::PASS:
                 if (rows(o.part) > 0) {
                     const size_t off = (size_t) r0(o.part) * N;

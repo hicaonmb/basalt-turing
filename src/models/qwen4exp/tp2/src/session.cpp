@@ -237,6 +237,10 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                 break;
             }
         if (hints.keep > (int) at && (size_t) hints.keep < body) cps.push_back((size_t) hints.keep);
+        // the reply this request continues begins at reply=N (the server's marker for a prompt that carries the reply
+        // so far): no checkpoint inside it, since the next request's reply is another one
+        if (hints.reply > (int) at)
+            cps.erase(std::remove_if(cps.begin(), cps.end(), [&](size_t i) { return i >= (size_t) hints.reply; }), cps.end());
     }
     size_t root = 0;
     if (caching && at == 0 && body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER))

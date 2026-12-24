@@ -7,8 +7,14 @@
 # The oldest CUDA a build takes is the one the release archives are built with: CUDA_VERSION in
 # .github/workflows/release.yml, read here so the two cannot drift. nvcc names its version as major.minor, so that is
 # what is compared.
+#
+# BASALT_TP2 is the one exception: bin/basalt-tp2 and bin/basalt-vision-tp2 are sm_75 only and build with CUDA 12.8
+# (12.8.93 compiles kernels.cu's nine parts, the MoE and DFlash2 kernels and the F16 vision encoder, and links both
+# programs), so a TP2 configure takes 12.8 rather than stop a Turing machine whose toolkit predates 13 for a Blackwell
+# program that configure does not build. The Blackwell programs still take release.yml's toolkit.
 
 set(_basalt_cuda_url "https://developer.nvidia.com/cuda-downloads")
+set(_basalt_tp2_cuda_min 12.8)
 get_filename_component(_basalt_release_yml "${CMAKE_CURRENT_LIST_DIR}/../.github/workflows/release.yml" ABSOLUTE)
 
 # the arguments joined: one line of text
@@ -29,6 +35,11 @@ endfunction()
 
 function(basalt_check_build_tools)
   _basalt_cuda_min()
+  # A TP2 configure builds the sm_75 programs, so it takes the Turing floor above; every other configure keeps the
+  # release toolkit's version.
+  if(BASALT_TP2 AND BASALT_CUDA_MIN VERSION_GREATER _basalt_tp2_cuda_min)
+    set(BASALT_CUDA_MIN ${_basalt_tp2_cuda_min})
+  endif()
   # The generator and the tool it runs. CMake's own errors for these come later and run over many lines.
   if(CMAKE_GENERATOR MATCHES "^Visual Studio ([0-9]+)")
     if(CMAKE_MATCH_1 LESS 17)

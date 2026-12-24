@@ -381,7 +381,9 @@ __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half
 // a receive slot per reduce hop, flags [2 sets][PF_RING_STEPS] set by the previous card's stream; n*: the next card's;
 // plan: this card's steps (pf_ring_plan.hpp)
 struct Engine::PfRing {
-    __half *send, *in[NCARD - 1][2], *ag[2];   // in, ag: host memory, written by the previous card
+    __half* send[2];   // per set: a sum on ring_st and one on the compute stream are in flight at once, each packs into
+                       // its set's buffer (one buffer for both let the two write each other's rows)
+    __half *in[NCARD - 1][2], *ag[2];   // in, ag: host memory, written by the previous card
     __half *din[NCARD - 1][2], *dag[2];        // this card's own copies in device memory (the add and the output read these)
     __half *nin[NCARD - 1][2], *nag[2];
     unsigned *flags, *nflags;
@@ -1129,7 +1131,7 @@ void Engine::prefill_alloc() {
         {
             PfRing& r = p->ring_ce;
             const size_t share = (size_t) (pf_c_ + NCARD - 1) / NCARD * N;   // a card's share of the rows
-            r.send = palloc<__half>(share);
+            for (int k = 0; k < 2; ++k) r.send[k] = palloc<__half>(share);
             for (int k = 0; k < 2; ++k) {
 #if FNX_HIP || !FNX_HOSTRING
                 if (pf_peer_) {   // device memory on this card: the previous card's kernels store into it
@@ -1241,6 +1243,9 @@ void Engine::prefill_alloc() {
                 p->boak[k] = palloc<float>((size_t) pf_c_ * N);
                 p->injak[k] = palloc<float>((size_t) pf_c_ * HC);
             }
+            // The overlap of a chunk's cross-card sums with the next chunk's compute. Two bounds make it safe, both in
+            // prefill_pass's ring_async: only the FFN half's sum is in flight at a time (the ring holds two sums, one per
+            // set, and the attention half's sum would make a third), and each set packs into its own send buffer.
             p->overlap = !p->ring_sm && env_int("FNX_PF_OVERLAP", 1) != 0;
             if (p->overlap) {
                 ckc(cudaStreamCreateWithFlags(&p->ring_st, cudaStreamNonBlocking), "ring stream");
@@ -1714,13 +1719,24 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // made here: the next chunk's experts reuse their buffers), while the pass's next chunk computes; `done` marks it
     // finished, and the chunk's next half waits for that alone. A layer runs every chunk's attention half, then every
     // chunk's FFN half, so there is a next chunk to compute meanwhile
-    auto ring_async = [&](int c, CardBuf& b, Pf& p, float* x, const RingMoe* m, int j, cudaEvent_t done, int rows, bool own = false) {
+    // The FFN second half's sum goes round the ring on ring_st while the pass's next chunk computes; the attention half's
+    // sum runs on the compute stream. Only one half at a time is in flight that way, and that bound is the ring's: its
+    // sets are picked by the sequence number's lowest bit (pf_ring_run's `set = seq & 1`, one flag row per set), so it
+    // holds two sums in flight and no more. Overlapping both halves put a third in flight and let a set be overwritten
+    // before its reader had it: a 16.7k token prompt after any request then produced different tokens from the
+    // unoverlapped read, and mostly faulted ("ring error 2" for a value past fp16's range, or an illegal access), while a
+    // stream synchronize anywhere in the pass hid it and FNX_PF_OVERLAP=0 was clean.
+    auto ring_async = [&](int c, CardBuf& b, Pf& p, float* x, const RingMoe* m, int j, cudaEvent_t done, int rows,
+                          bool own = false, bool async = true) {
+        const cudaStream_t st = async ? p.ring_st : b.st;
         if (m) k_pfr_addend<<<rows, 512, 0, b.st>>>(x, m->part, m->topw, m->logits, rows);
-        ckc(cudaEventRecord(p.ev_go[j], b.st), "ring go");
-        ckc(cudaStreamWaitEvent(p.ring_st, p.ev_go[j], 0), "ring go");
-        pf_ring(p, c, x, rows, nullptr, b.ring.err, p.ring_st, own);
-        if (p.rccl) p.post.push_back([&p, done] { ckc(cudaEventRecord(done, p.ring_st), "ring done"); });   // after the sum's conversion, once the group is closed
-        else ckc(cudaEventRecord(done, p.ring_st), "ring done");
+        if (async) {
+            ckc(cudaEventRecord(p.ev_go[j], b.st), "ring go");
+            ckc(cudaStreamWaitEvent(st, p.ev_go[j], 0), "ring go");
+        }
+        pf_ring(p, c, x, rows, nullptr, b.ring.err, st, own);
+        if (p.rccl) p.post.push_back([&p, done, st] { ckc(cudaEventRecord(done, st), "ring done"); });   // after the sum's conversion, once the group is closed
+        else ckc(cudaEventRecord(done, st), "ring done");
     };
     // with the overlap an attention chunk's merge (then wo and its sum) waits until the next chunk's hc read is issued,
     // its exchange crossing the links meanwhile; the layer's last chunk finishes after the layer's chunks
@@ -1730,7 +1746,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         p.att_pend = -1;
         pf_attn_finish(p, c, rows, j & 1, b.st);
         pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st);
-        if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows, hs && l >= PLE_LAYER);   // the last layer's sum: unused
+        if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows, hs && l >= PLE_LAYER, false);   // the last layer's sum: unused
     };
     // FNX_PF_HCSPLIT: layer l's attention half (half 0) or FFN half (1) reads its hyper-connection on this card's rows of chunk j (use(j) done) and starts the
     // swap of the resulting `mixed` rows; the half's heavy part waits for the swap (ev_ag). The sum that feeds a split read is a reduce-scatter only (ring_async's
@@ -1916,7 +1932,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 }
                 if (p.ring_sm) ring_sum(p.ring, p.bo_a, C, (const unsigned*) (p.ctl + 1), 2 * l, b.st);
                 else if (p.overlap) {
-                    if (!is_attn(l) || p.attn_dec) ring_async(c, b, p, p.bo_a, nullptr, j, p.ev_ra[j], C, hs && l >= PLE_LAYER);   // else finish_att's
+                    if (!is_attn(l) || p.attn_dec) ring_async(c, b, p, p.bo_a, nullptr, j, p.ev_ra[j], C, hs && l >= PLE_LAYER, false);   // else finish_att's
                 } else pf_ring(p, c, p.bo_a, C, nullptr, b.ring.err, b.st);
             });
         }

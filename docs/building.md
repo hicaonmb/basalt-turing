@@ -12,7 +12,8 @@ where to get it:
 - nvcc of the CUDA version the release archives are built with (`CUDA_VERSION` in `.github/workflows/release.yml`, as
   major.minor) or newer. It is the one in `-DCMAKE_CUDA_COMPILER`, `CUDACXX`, `PATH`, `CUDA_PATH` or `/usr/local/cuda/bin`,
   in that order; with a Visual Studio generator, the toolkit of the toolset's `cuda=` or of `CUDA_PATH`, which needs its
-  Visual Studio integration.
+  Visual Studio integration. A `-DBASALT_TP2=ON` configure is the exception and takes 12.8, the toolkit its `sm_75`
+  targets build with ([Qwen4 TP2](models/qwen4-35b-a3b-tp2.md#build)).
 - A generator Basalt builds with: Ninja (with `ninja` on `PATH`; on Windows, inside the Visual Studio environment), Unix
   Makefiles, or Visual Studio 2022 or newer.
 - GCC 13 or newer on Linux, MSVC 19.44 or newer on Windows. Clang is accepted as it is, untested.

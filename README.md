@@ -147,7 +147,13 @@ with NVLink/CUDA P2P), ported from Strata's sFNX split engine. It is a separate 
 ```sh
 cmake --preset release -DBASALT_MODELS=qwen4exp -DBASALT_TP2=ON
 cmake --build --preset release --target basalt-tp2 basalt-vision-tp2
+```
 
+Both targets are `sm_75` and build with CUDA 12.8 or newer, and the preset needs CMake 3.30 or newer with Ninja: a
+machine whose system CMake or Ninja is older gets them from a Python environment (`.buildenv`) as
+[the TP2 page](docs/models/qwen4-35b-a3b-tp2.md#build) describes.
+
+```sh
 # Default MTP drafter:
 CUDA_VISIBLE_DEVICES=0,1 bin/basalt-tp2 --serve \
   --native /path/to/split-native-iq4nl-q8ple.gguf \
@@ -177,7 +183,7 @@ CUDA_VISIBLE_DEVICES=0,1 bin/basalt-tp2 --serve \
    # If downloaded into MTP/, move or reference MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf
    ```
 
-2. **Convert the GGUF to a `DF2P` `.pack`** with [dflash2_gguf_pack.py](src/models/qwen4exp/tp2/tools/dflash2_gguf_pack.py) (requires `numpy`). By default it quantizes the 5-layer dense trunk (`fc`, attention, MLP, dynamic conv projections, and `selector_hidden`) to `Q4_0` and keeps the selector codebooks in `Q8_0` (`286.2 MB`, `273 MiB`, 81 tensors):
+2. **Convert the GGUF to a `DF2P` `.pack`** with [dflash2_gguf_pack.py](src/models/qwen4exp/tp2/tools/dflash2_gguf_pack.py); run it with the `.buildenv` `python3` of the [build step](#build-and-run), which has the `numpy` it needs. By default it quantizes the 5-layer dense trunk (`fc`, attention, MLP, dynamic conv projections, and `selector_hidden`) to `Q4_0` and keeps the selector codebooks in `Q8_0` (`286.2 MB`, `273 MiB`, 81 tensors):
 
    ```sh
    python3 src/models/qwen4exp/tp2/tools/dflash2_gguf_pack.py \

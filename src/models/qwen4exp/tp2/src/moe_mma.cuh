@@ -347,6 +347,8 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     const int rg = warp % WR, tg = warp / WR;
     const bool split = WT > 1 && nt <= TT;
     const int tb = split ? 0 : tg * TT;   // the warp's first token tile
+    // 8-token tiles this warp needs: the last job of an expert is often short (16 rows of 64), the rest are padding
+    const int nu = 2 * TT < 2 * (nt - tb) ? 2 * TT : 2 * (nt - tb);
     const int lane = threadIdx.x & 31;
 #if FNX_HIP
     // the warp's 32 rows x 16 TT tokens: 2 x TT WMMA tiles of 16 x 16 (lane l loads weight row / token l & 15 of a tile, 8 k at
@@ -442,6 +444,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
                     }
 #pragma unroll
                     for (int u = 0; u < 2 * TT; ++u) {
+                        if (u >= nu) break;
                         const __half* bp = bcol16 + u * 8 * MM_LD + kk;
                         fb[u][0] = *reinterpret_cast<const uint32_t*>(bp);
                         fb[u][1] = *reinterpret_cast<const uint32_t*>(bp + 8);
@@ -449,7 +452,8 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
 #pragma unroll
                     for (int r = 0; r < 2; ++r)
 #pragma unroll
-                        for (int u = 0; u < 2 * TT; ++u) mma_16816(acc16[r][u], fa[r][0], fa[r][1], fa[r][2], fa[r][3], fb[u][0], fb[u][1]);
+                        for (int u = 0; u < 2 * TT; ++u)
+                            if (u < nu) mma_16816(acc16[r][u], fa[r][0], fa[r][1], fa[r][2], fa[r][3], fb[u][0], fb[u][1]);
 #endif
                 } else if constexpr (PATH_1688) {
 #if FNX_ARCH >= 75 && FNX_ARCH < 80
@@ -458,6 +462,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
                     static_assert(TT == 2 || TT == 4, "HMMA.1688 ldmatrix expects TT == 2 or 4");
 #pragma unroll
                     for (int h = 0; h < TT / 2; ++h) {
+                        if (h * 4 >= nu) break;
                         uint32_t bt[4];
                         mm_ldsm_x4(bt, bcol_l + h * 32 * MM_LD + kk);
                         b4[4 * h + 0] = bt[0];
@@ -469,7 +474,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
                     for (int r = 0; r < 2; ++r)
 #pragma unroll
                         for (int u = 0; u < 2 * TT; ++u)
-                            mma_1688(acc16[r][u], a4[2 * r], a4[2 * r + 1], b4[u]);
+                            if (u < nu) mma_1688(acc16[r][u], a4[2 * r], a4[2 * r + 1], b4[u]);
 #endif
                 } else {
                     uint4 a[2][2], b[TT][2];
@@ -519,9 +524,11 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
 #pragma unroll
         for (int r = 0; r < 2; ++r)
 #pragma unroll
-            for (int u = 0; u < 2 * TT; ++u)
+            for (int u = 0; u < 2 * TT; ++u) {
+                if (u >= nu) break;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) sob[(u * 8 + 2 * t4 + (j & 1)) * SLD + r * 16 + g + (j >> 1) * 8] = acc16[r][u][j];
+            }
     } else {
         const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4, cb = lane & 2;
         float* sob = so + (split ? tg * LO * SLD : tb * 16 * SLD) + rg * 32 + (q >> 1) * 16;
@@ -584,6 +591,7 @@ __global__ void __launch_bounds__(256) k_moe_mma_128(
     const int row0 = blockIdx.x * 128;
     const int rg = warp & 3, tg = warp >> 2, tb = (nt <= 2) ? 0 : tg * 2;
     const bool split = (nt <= 2);
+    const int nu = 4 < 2 * (nt - tb) ? 4 : 2 * (nt - tb);   // 8-token tiles this warp needs
     const __half* arow_l = sw + (rg * 32 + lane) * MM_LD;
     const __half* bcol_l = sx + (tb * 16 + lane) * MM_LD;
     float acc16[2][4][4] = {};
@@ -781,7 +789,8 @@ __global__ void __launch_bounds__(256) k_moe_mma_128(
 #pragma unroll
                 for (int r = 0; r < 2; ++r)
 #pragma unroll
-                    for (int u = 0; u < 4; ++u) mma_1688(acc16[r][u], a4[2 * r], a4[2 * r + 1], b4[u]);
+                    for (int u = 0; u < 4; ++u)
+                        if (u < nu) mma_1688(acc16[r][u], a4[2 * r], a4[2 * r + 1], b4[u]);
             }
         }
         __syncthreads();
@@ -793,13 +802,15 @@ __global__ void __launch_bounds__(256) k_moe_mma_128(
 #pragma unroll
             for (int r = 0; r < 2; ++r)
 #pragma unroll
-                for (int u = 0; u < 4; ++u)
+                for (int u = 0; u < 4; ++u) {
+                    if (u >= nu) break;
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         const int tok = u * 8 + 2 * t4 + (j & 1), rr = rg * 32 + r * 16 + g + (j >> 1) * 8;
                         if (split && tg_id == 1) stg[tok][rr] += acc16[r][u][j];
                         else stg[tok][rr] = acc16[r][u][j];
                     }
+                }
         }
         __syncthreads();
         if (!split) {

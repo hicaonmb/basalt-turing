@@ -209,8 +209,13 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
         c.kv.reset();
         live_ = std::move(c);
-        std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
+        const double restored_ms = ms_since(t_load);
+        ++cache_->restores;
+        cache_->restored_tokens += (long) from_parked;
+        cache_->restored_ms_total += restored_ms;
+        std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, restored_ms,
                      cache_->parked.size(), bytes_held());
+        notify((int) from_parked, restored_ms);
     } else if (from_live < hist.size()) {
         if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
         if (ck_live >= 0) {
@@ -259,13 +264,18 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             e_.on_prefill_chunk = [&, pos](int done) {
                 if (progress) progress((int) pos + done, n);
             };
+            e_.on_prefill_layer = [&, pos](int rows_done) {
+                if (on_read_live) on_read_live((int) pos + rows_done, n);
+            };
             try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
                 e_.prefill(seg, prompt[end]);
             } catch (...) {
                 e_.on_prefill_chunk = nullptr;
+                e_.on_prefill_layer = nullptr;
                 throw;
             }
             e_.on_prefill_chunk = nullptr;
+            e_.on_prefill_layer = nullptr;
             pos = end;
         }
         if (end == body) break;
@@ -283,6 +293,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                 cache_->parked.push_back(std::move(c));
                 std::fprintf(stderr, "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
                              root, cache_->parked.back().ckpts.size(), ms_since(t_root));
+                notify();
             }
         }
         checkpoint(live_);
@@ -299,13 +310,22 @@ void Session::checkpoint(Conv& c) {
 }
 
 size_t Session::bytes_held() const {
-    size_t t = 0;
-    for (const State& s : live_.ckpts) t += s->total();
+    size_t t = live_bytes();
     for (const Conv& c : cache_->parked) {
         t += c.kv->total();
         for (const State& s : c.ckpts) t += s->total();
     }
     return t;
+}
+
+size_t Session::live_bytes() const {
+    size_t t = 0;
+    for (const State& s : live_.ckpts) t += s->total();
+    return t;
+}
+
+void Session::notify(int restored_tokens, double restored_ms) {
+    if (cache_ && cache_->on_change) cache_->on_change(cache_stats(), restored_tokens, restored_ms);
 }
 
 // the live sequence to host memory, if it is long enough to be worth the copy
@@ -323,6 +343,7 @@ void Session::park_live_() {
     cache_->parked.push_back(std::move(c));
     std::fprintf(stderr, "conversation cache: parked %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", hist.size(), ms_since(t_park),
                  cache_->parked.size(), bytes_held());
+    notify();
 }
 
 void Session::park() {
@@ -350,17 +371,24 @@ void Session::reload(const Engine::SeqState& s) {
     live_.used = ++cache_->clock;
 }
 
-// least recently used parked conversations out until the held states and `need` more fit the budget
+// least recently used parked conversations out until the held states and `need` more fit the budget and the parked
+// count is within the limit
 void Session::evict(size_t need) {
-    while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {
+    bool changed = false;
+    while ((bytes_held() + need > cache_->budget || cache_->parked.size() > cache_->max_convs) && !cache_->parked.empty()) {
         size_t old = 0;
         for (size_t i = 1; i < cache_->parked.size(); ++i)
             if (cache_->parked[i].used < cache_->parked[old].used) old = i;
         std::fprintf(stderr, "conversation cache: evicted %zu tokens\n", cache_->parked[old].len);
         cache_->parked.erase(cache_->parked.begin() + old);
         ++cache_->evictions;
+        changed = true;
     }
-    while (bytes_held() + need > cache_->budget && !live_.ckpts.empty()) live_.ckpts.erase(live_.ckpts.begin());
+    while (bytes_held() + need > cache_->budget && !live_.ckpts.empty()) {
+        live_.ckpts.erase(live_.ckpts.begin());
+        changed = true;
+    }
+    if (changed) notify();
 }
 
 CacheStats Session::cache_stats() const {
@@ -370,6 +398,10 @@ CacheStats Session::cache_stats() const {
     s.parked = (int) cache_->parked.size();
     s.bytes = bytes_held();
     s.evictions = cache_->evictions;
+    s.refused = cache_->refused;
+    s.restores = cache_->restores;
+    s.restored_tokens = cache_->restored_tokens;
+    s.restored_ms_total = cache_->restored_ms_total;
     return s;
 }
 
@@ -396,6 +428,96 @@ std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1) {
     r.erase(std::find_if(r.begin(), r.end(), [](int t) { return t >= Engine::IMAGE_TOK; }), r.end());
     return r;
 }
+
+// Suffix drafter (after Shale's): a 5-gram hash table holding up to 16 recent positions per 5-gram, the longest
+// backward match (up to 64 tokens) among them, and its continuation up to max_k tokens. A 5-gram key keeps the
+// right occurrence of code with many near-identical functions (numbers in the last few tokens make it unique);
+// unlike the first-match scan above it finds a long copy even when a short accidental match sits closer, and it may
+// propose past the backward match into the earlier occurrence's continuation (reading history up to the current suffix).
+class SuffixDrafter {
+public:
+    explicit SuffixDrafter(size_t capacity) {
+        size_t cap = 16;
+        while (cap < capacity * 2) cap <<= 1;
+        table_.assign(cap, Slot{});
+        mask_ = cap - 1;
+        hist_.reserve(capacity);
+    }
+    void append(const int* toks, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            hist_.push_back(toks[i]);
+            const size_t end = hist_.size() - 1;
+            if (end < 4) continue;
+            Slot* s = find(key_at(end), true);
+            if (s == nullptr) continue;
+            for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
+            s->pos[0] = (uint32_t) end;
+            if (s->n < WAYS) ++s->n;
+        }
+    }
+    // continuation into out (up to max_k); match_len: the backward match length; returns how many tokens
+    int propose(int max_k, std::vector<int>& out, int& match_len) {
+        out.clear();
+        match_len = 0;
+        const size_t n = hist_.size();
+        if (n < 6 || max_k <= 0) return 0;
+        const size_t cur = n - 1;
+        const Slot* s = find(key_at(cur), false);
+        if (s == nullptr) return 0;
+        size_t best_end = 0;
+        int best_len = 0;
+        for (int w = 0; w < s->n; ++w) {
+            const size_t p = s->pos[w];
+            if (p >= cur) continue;
+            int len = 0;
+            while (len < MAX_MATCH && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
+            if (len > best_len) {
+                best_len = len;
+                best_end = p;
+            }
+        }
+        if (best_len < 5) return 0;
+        match_len = best_len;
+        for (size_t q = best_end + 1; q <= cur && (int) out.size() < max_k; ++q) out.push_back(hist_[q]);
+        return (int) out.size();
+    }
+
+private:
+    static constexpr int WAYS = 16;
+    static constexpr int MAX_MATCH = 64;
+    struct Slot {
+        uint64_t key = 0;
+        uint32_t pos[WAYS] = {};
+        uint8_t n = 0;
+    };
+    static uint64_t mix(uint64_t x) {
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdull;
+        x ^= x >> 33;
+        x *= 0xc4ceb9fe1a85ec53ull;
+        return x ^ (x >> 33);
+    }
+    uint64_t key_at(size_t end) const {
+        uint64_t k = 0x9E3779B97F4A7C15ull;
+        for (int i = 4; i >= 0; --i) k = mix(k ^ ((uint64_t) (uint32_t) hist_[end - i] + 0x632BE59BD9B4E019ull * (uint64_t) (i + 1)));
+        return k | 1ull;
+    }
+    Slot* find(uint64_t key, bool insert) {
+        for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
+            Slot& s = table_[i];
+            if (s.key == key) return &s;
+            if (s.key == 0) {
+                if (!insert) return nullptr;
+                s.key = key;
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+    std::vector<Slot> table_;
+    std::vector<int> hist_;
+    size_t mask_ = 0;
+};
 
 void apply_penalties_host(std::vector<float>& logits, const Engine::Penalties::Row& pen) {
     const int n = (int) logits.size();
@@ -466,8 +588,19 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
-    constexpr double ROUND_MS = 7.0, DRAFT_ROW_MS = 1.0, DRAFT_CALL_MS = 0.55, DECAY = 0.97;
+    // FNX_DRAFT_ROUND_MS / FNX_DRAFT_ROW_MS / FNX_DRAFT_CALL_MS: the planner's cost model (a round's base cost, a verify
+    // row, a draft call). The q4lite defaults are the Q4 calibration above; Flash-Next on one card has a longer round
+    // (~19 ms), a verify row of ~4.5 ms (about ten more distinct experts, their copies and CPU work) and a ~1.5 ms draft
+    // call
+    static const double ROUND_MS = env_num("FNX_DRAFT_ROUND_MS", FNX_Q4LITE ? 7.0 : 19.0);
+    static const double DRAFT_ROW_MS = env_num("FNX_DRAFT_ROW_MS", FNX_Q4LITE ? 1.0 : 4.5);
+    static const double DRAFT_CALL_MS = env_num("FNX_DRAFT_CALL_MS", FNX_Q4LITE ? 0.55 : 1.5);
+    constexpr double DECAY = 0.97;
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
+    // the window cost for the lookup policy (Q4LITE: measured round ~7 ms base, ~1.6-2 ms a verify row, ~0.55 ms a draft call)
+    const double cost_base = env_num("FNX_DRAFT_BASE_MS", FNX_Q4LITE ? 7.0 : 19.0);
+    const double cost_row = env_num("FNX_DRAFT_ROWCOST_MS", FNX_Q4LITE ? 1.6 : 4.5);
+    auto window_cost = [&](int k, int calls) { return cost_base + k * cost_row + calls * DRAFT_CALL_MS; };
     auto chain_len = [&](double call_ms) {
         int best = K_;
         double best_rate = -1.0, expect = 1.0, reach = 1.0;
@@ -478,6 +611,27 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         return best;
     };
+    // suffix lookup acceptance by backward match length (<6, <12, <24, >=24) and position in the window: the
+    // probability a draft at that position stands given the ones before it (EMA; Shale's priors per bucket)
+    const bool lookup_v2 = LK_ > 0 && env_int("FNX_LOOKUP_V2", 1) != 0;
+    static const double LK_PRIOR[4] = {0.75, 0.88, 0.93, 0.96};
+    double lk_tried[4][MAXT] = {}, lk_stood[4][MAXT] = {};
+    for (int b = 0; b < 4; ++b)
+        for (int j = 0; j < MAXT; ++j) {
+            lk_tried[b][j] = 4.0;
+            lk_stood[b][j] = 4.0 * LK_PRIOR[b];
+        }
+    auto lk_bucket = [](int match) { return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3; };
+    auto lk_expect = [&](int b, int k) {
+        double expect = 1.0, reach = 1.0;
+        for (int j = 0; j < k; ++j) {
+            reach *= lk_stood[b][j] / lk_tried[b][j];
+            expect += reach;
+        }
+        return expect;
+    };
+    const double lk_margin = env_num("FNX_LOOKUP_MARGIN", 0.02);
+    const int lk_maxk = std::min(MAXT - 1, (int) env_int("FNX_LOOKUP_MAXK", MAXT - 1));   // at most this many lookup drafts past d1
     std::mt19937_64 rng(s.seed ? *s.seed : std::random_device{}());
     std::uniform_real_distribution<double> unif(0.0, 1.0);
     const auto t0 = std::chrono::steady_clock::now();
@@ -488,6 +642,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     std::vector<Dist> qs;   // per draft, the distribution it was drawn from; empty: a fixed draft (lookup, argmax)
     bool mtp_round = false;   // the drafts are an MTP chain (its acceptance feeds chain_len)
     int mtp_chains = 0;
+    std::unique_ptr<SuffixDrafter> sd;
+    if (lookup_v2) {
+        sd = std::make_unique<SuffixDrafter>(ctx.size() + (size_t) std::max(0, max_new) + 4096);
+        sd->append(ctx.data(), ctx.size());
+    }
+    int round_src = 0;   // 0 none, 1 MTP chain, 2 suffix lookup (this window's drafts)
+    int round_match = 0;   // lookup's backward match length
     // one draft from the draft layer for the token after pen_seq (the penalty window before it)
     auto draft_one = [&](int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,
                          Dist& q) {
@@ -625,11 +786,27 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         const auto tc = std::chrono::steady_clock::now();
         e_.commit(used);
         st.commit_ms += ms_since(tc);
+        if (round_src == 2) {
+            const int b = lk_bucket(round_match);
+            const int acc = used - 1, k = (int) drafts.size();
+            for (int j = 0; j < k && j <= acc; ++j) {
+                lk_tried[b][j] = lk_tried[b][j] * DECAY + 1.0;
+                lk_stood[b][j] = lk_stood[b][j] * DECAY + (j < acc ? 1.0 : 0.0);
+            }
+        }
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
         st.drafts_accepted += used - 1;
+        for (size_t j = 0; j < drafts.size() && j < 16; ++j) {
+            ++st.pos_offered[j];
+            if ((int) j < used - 1) ++st.pos_accepted[j];
+        }
+        if (on_round) on_round(st);
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
+        if (sd) sd->append(o.data(), (size_t) used);
         x = o[used - 1];
+        round_src = 0;
+        round_match = 0;
         if (done) break;
         // the draft layer reads the kept rows either way (its cells stay current for later turns)
         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
@@ -675,6 +852,55 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             drafts.clear(), qs.clear();
             continue;
         }
+        if (lookup_v2) {
+            int match_len = 0;
+            std::vector<int> lkt;
+            int avail = sd->propose(std::min(LK_, MAXT - 1), lkt, match_len);
+            auto it = std::find_if(lkt.begin(), lkt.end(), [](int t) { return t >= Engine::IMAGE_TOK; });
+            avail = (int) (it - lkt.begin());
+            // MTP option: the chain length the acceptance model picks, and its expected tokens per ms
+            const int k_mtp = !adapt ? K_ : std::min(K_, chain_len(DRAFT_CALL_MS));
+            double mtp_rate = 0.0;
+            {
+                double expect = 1.0, reach = 1.0;
+                for (int j = 0; j < k_mtp; ++j) {
+                    reach *= stood[(size_t) j] / tried[(size_t) j];
+                    expect += reach;
+                }
+                mtp_rate = expect / window_cost(k_mtp, k_mtp);
+            }
+            // suffix lookup option: expected tokens by the per-position acceptance; only d1's draft call was spent
+            double lk_best = -1.0;
+            int lk_k = 0;
+            if (avail > 0) {
+                const int b = lk_bucket(match_len);
+                const int cap = std::min(avail, lk_maxk);
+                for (int k = 1; k <= cap; ++k) {
+                    const double rate = lk_expect(b, k) / window_cost(k, 1);
+                    if (rate > lk_best) lk_best = rate, lk_k = k;
+                }
+            }
+            if (lk_k > 0 && lk_best > mtp_rate * (1.0 + lk_margin)) {
+                drafts.assign(lkt.begin(), lkt.begin() + lk_k);
+                qs.assign(drafts.size(), Dist{});
+                ++st.lookup_rounds;
+                round_src = 2;
+                round_match = match_len;
+                continue;
+            }
+            int k = k_mtp;
+            if (adapt && k < K_ && (++mtp_chains % 4 == 0)) k = std::min(K_, k + 1);
+            mtp_round = true;
+            round_src = 1;
+            drafts = {d1}, qs = {std::move(q1)};
+            for (int j = 1; j < k; ++j) {
+                if (pen_drafts) pen_seq.push_back(drafts.back());
+                Dist q;
+                drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q));
+                qs.push_back(std::move(q));
+            }
+            continue;
+        }
         drafts = lookup(ctx, d1);
         qs.assign(drafts.size(), Dist{});
         if (!drafts.empty()) {   // the tokens after d1 follow from it and the context: fixed
@@ -687,6 +913,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // chain cost prose ~0.9 ms a round)
         const int k = !adapt ? K_ : std::min(K_, chain_len(DRAFT_CALL_MS) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
         mtp_round = true;
+        round_src = 1;
         drafts = {d1}, qs = {std::move(q1)};
         for (int j = 1; j < k; ++j) {
             if (pen_drafts) pen_seq.push_back(drafts.back());

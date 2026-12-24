@@ -1,5 +1,6 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
+#include "cpu_share_api.hpp"
 #include "env.hpp"
 
 #include <cuda_runtime.h>
@@ -201,6 +202,15 @@ void Engine::use_lane(int i) {
     history_ = std::move(now.history);
     now.history.clear();
     for (CardBuf* b : cb_) card_lane(*b, b->lanes[(size_t) i]);
+    kv_cache_clear();   // the cache holds the lane we left
+}
+
+void Engine::kv_cache_clear() {
+    for (CardBuf* b : cb_) {
+        if (!b->kvc.slots) continue;
+        ck(cudaSetDevice(b->dev), "set");
+        kv_cache_reset(b->kvc, b->st);
+    }
 }
 
 void Engine::set_images(const std::vector<Image>& images) {
@@ -453,7 +463,25 @@ Engine::~Engine() {
     std::vector<std::function<void()>> o = take_owned();
     for (auto it = o.rbegin(); it != o.rend(); ++it) (*it)();
     cudaGetLastError();
+    cpu_share_destroy(cs_);
+    cs_ = nullptr;
+    cs_dev_ = nullptr;
+    if (spill_.size() == (size_t) NCARD) {
+        for (int c = 0; c < NCARD; ++c) {
+            cudaSetDevice(m_.cards[(size_t) c].dev);
+            for (SpillPool& sp : spill_[(size_t) c]) {
+                sp.slab.clear();
+                sp.free.clear();
+            }
+        }
+    }
+    spill_.clear();
     for (CardBuf* b : cb_) delete b;
+}
+
+// FNX_CPU_SHARE: the windows whose graphs carry the control block (a single card, no probe, no dump, experts in RAM)
+bool Engine::cpu_share_live() const {
+    return cs_ != nullptr && !dump && cb_[0]->probe_cnt == nullptr && cache_live();
 }
 
 void Engine::embed_token(int tok, int cell, float* out) const {
@@ -582,6 +610,32 @@ void each_card_thread(int n, const std::function<void(int)>& f) {
         if (e) std::rethrow_exception(e);
 }
 
+// FNX_KV_STREAM: a lane's host K/V rows (positions 0 .. pos-1 of every slot's K region and V region)
+static size_t host_kv_bytes(const CardBuf& b, int pos, bool kv) {
+    if (!kv || !kv_stream() || pos <= 0) return 0;
+    return (size_t) KVP_SLOTS * 2 * (size_t) pos * b.pg.pos_stride;
+}
+static void host_kv_pack(const CardBuf& b, const LaneDev& L, int pos, char* dst) {
+    const size_t n = (size_t) pos * b.pg.pos_stride;
+    for (int s = 0; s < KVP_SLOTS; ++s) {
+        const char* k = L.hkv_host + (size_t) s * b.pg.slot_stride;
+        std::memcpy(dst, k, n);
+        dst += n;
+        std::memcpy(dst, k + b.pg.v_off, n);
+        dst += n;
+    }
+}
+static void host_kv_unpack(const CardBuf& b, const LaneDev& L, int pos, const char* src) {
+    const size_t n = (size_t) pos * b.pg.pos_stride;
+    for (int s = 0; s < KVP_SLOTS; ++s) {
+        char* k = L.hkv_host + (size_t) s * b.pg.slot_stride;
+        std::memcpy(k, src, n);
+        src += n;
+        std::memcpy(k + b.pg.v_off, src, n);
+        src += n;
+    }
+}
+
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("save_state: a window is not committed");
     auto s = std::make_shared<SeqState>();
@@ -594,24 +648,30 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     s->bytes.assign(NCARD, 0);
     const unsigned half = (tag_ + 1u) & 1u;
     std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
+    std::vector<size_t> dev_bytes(NCARD, 0);
     for (int c = 0; c < NCARD; ++c) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
+        dev_bytes[(size_t) c] = n;
+        const size_t hk = c == 0 ? host_kv_bytes(*cb_[0], pos_, kv) : 0;   // streaming is single card: the host rows follow the device pieces
+        const size_t tot = n + hk;
 #ifdef _WIN32
-        s->host[c] = _aligned_malloc((n + 4095) / 4096 * 4096, 4096);
+        s->host[c] = _aligned_malloc((tot + 4095) / 4096 * 4096, 4096);
 #else
-        s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
+        s->host[c] = std::aligned_alloc(4096, (tot + 4095) / 4096 * 4096);
 #endif
         if (!s->host[c])
-            throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
+            throw std::runtime_error("save_state: host memory for " + std::to_string(tot >> 20) + " MiB (" + std::to_string(host_available_mib()) +
                                      " MiB available)");
-        s->bytes[c] = n;
+        s->bytes[c] = tot;
     }
     each_card_thread(NCARD, [&](int c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
-        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true);
+        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], dev_bytes[(size_t) c], true);
     });
+    if (const size_t hk = host_kv_bytes(*cb_[0], pos_, kv); hk > 0)
+        host_kv_pack(*cb_[0], cb_[0]->lanes[(size_t) cur_], pos_, (char*) s->host[0] + dev_bytes[0]);
     return s;
 }
 
@@ -624,16 +684,24 @@ void Engine::load_state(const SeqState& s) {
     if (s.kv) ensure_pages(pos);
     const unsigned half = (tag_ + 1u) & 1u;
     std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
+    std::vector<size_t> dev_bytes(NCARD, 0);
     for (int c = 0; c < NCARD; ++c) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos, s.kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
-        if (n != s.bytes[c]) throw std::runtime_error("load_state: a state saved with another layout");
+        dev_bytes[(size_t) c] = n;
+        const size_t hk = c == 0 ? host_kv_bytes(*cb_[0], pos, s.kv) : 0;
+        if (n + hk != s.bytes[c]) throw std::runtime_error("load_state: a state saved with another layout");
     }
     each_card_thread(NCARD, [&](int c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
-        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
+        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], dev_bytes[(size_t) c], false);
     });
+    if (const size_t hk = host_kv_bytes(*cb_[0], pos, s.kv); hk > 0) {
+        host_kv_unpack(*cb_[0], cb_[0]->lanes[(size_t) cur_], pos, (const char*) s.host[0] + dev_bytes[0]);
+        ck(cudaStreamSynchronize(cb_[0]->st), "load host kv");   // host writes to the mapped rows visible to later kernels
+    }
+    kv_cache_clear();   // the restored K/V rows replace whatever the cache held
     history_ = s.tokens;
     pos_ = pos;
     if (df2_) df2_forget(cur_);
@@ -660,6 +728,7 @@ void Engine::reset() {
             ck(cudaMemsetAsync(b.chist[l], 0, (size_t) 2 * 3 * w.conv_ch() * 4, b.st), "reset conv history");
         }
         ck(reset_hists(b), "reset histories");
+        if (b.kvc.slots) kv_cache_reset(b.kvc, b.st);
         ck(cudaStreamSynchronize(b.st), "reset sync");
     }
     release_pages();
@@ -846,6 +915,8 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.ev1, b.st), "event");
     };
+    const bool cs_on = cpu_share_live();
+    if (cs_on) cpu_share_begin(cs_);
     if (dump || std::getenv("FNX_EAGER") != nullptr) {
         each(upload);
         dump_dev("R0", -1, cb_[0]->R, T, ROW_W);
@@ -883,6 +954,7 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
                 throw std::runtime_error(err);
         }
     }
+    if (cs_on) cpu_share_service(cs_, T);
     unsigned err = 0;
     float gpu_ms = 0.f;
     each([&](int c, CardBuf& b, const CardW&) {
@@ -894,6 +966,7 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         last_card_ms[c] = ms;
     });
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("window: ") + e);
+    if (cs_on) cpu_share_window(cs_, gpu_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     std::vector<int> out(T);
     for (int t = 0; t < T; ++t) {
         int best = 0;
@@ -968,6 +1041,8 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
                "lane ctl");
     });
     const std::vector<int> bkey = graph_key(lanes);
+    const bool cs_on = cpu_share_live();
+    if (cs_on) cpu_share_begin(cs_);
     if (!batch_graph_ready(T, bkey)) {
         batch_graph_stash(T);
         const auto tc = std::chrono::steady_clock::now();
@@ -1007,6 +1082,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.ev1, b.st), "event");
     });
+    if (cs_on) cpu_share_service(cs_, T);
     unsigned err = 0;
     float gpu_ms = 0.f;
     each([&](int c, CardBuf& b, const CardW&) {
@@ -1166,6 +1242,8 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     key.insert(key.end(), counts.begin(), counts.end());
     last_capture_ms = 0.0;
     last_kind_ = 0;
+    const bool cs_on = cpu_share_live();
+    if (cs_on) cpu_share_begin(cs_);
     bool eager = false;
     if (!batch_graph_ready(T, key)) {
         eager = lazy_capture(key);
@@ -1297,6 +1375,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.ev1, b.st), "event");
     });
+    if (cs_on) cpu_share_service(cs_, T);
     unsigned err = 0;
     float gpu_ms = 0.f;
     each([&](int c, CardBuf& b, const CardW&) {

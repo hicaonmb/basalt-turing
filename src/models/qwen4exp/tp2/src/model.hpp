@@ -19,6 +19,9 @@ namespace fnx {
 #error "FNX_NCARD is unset: build through the Makefile (make FNX_NCARD=2, 3, 4, 6 or 8)"
 #endif
 constexpr int NCARD = FNX_NCARD;
+// Receive-slot count for the cross-card exchanges: NCARD - 1 on two cards or more, 1 on a single card where the
+// exchange code is bypassed but its arrays still have to be well-formed.
+constexpr int NCARD_M1 = NCARD > 1 ? NCARD - 1 : 1;
 // the model a build is for (make FNX_MODEL=27b: Qwen3.8-27B, dense, src/s27.*; the default: Flash-Next). Unset is a
 // build made outside the Makefile, as with FNX_NCARD
 #ifndef FNX_27B
@@ -71,7 +74,7 @@ constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = N / PLE_H
 
 namespace fnx {
 
-static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
+static_assert(ncard_ok(NCARD), "FNX_NCARD: 1, 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
 // the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
 // evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
 // buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
@@ -112,7 +115,7 @@ struct DW {
 // window's experts that are not in a slot take one of their pool's (CLOCK: the first slot not used since the pool's
 // hand last passed), copied in from RAM, and the layer's tables (LayerW gu_e.ep / down_e.ep: rows of ep_gu / ep_dn)
 // follow. All device memory; the same steps on every card.
-constexpr int EC_POOLS = 4;
+constexpr int EC_POOLS = 8;   // Flash-Next's IQ3_S set has 7 (gate|up, down) quant-type pairs; q4_lite 3
 struct ExpertCache {
     int n_slots = 0;                     // all pools'
     int n_pools = 0;
@@ -122,8 +125,8 @@ struct ExpertCache {
     char* pool[EC_POOLS] = {};
     const char** ep_gu = nullptr;        // [NL * NEXP]: where each expert's gate|up is now
     const char** ep_dn = nullptr;
-    const char* const* host_gu = nullptr;  // [NL * NEXP]: its copy in host memory
-    const char* const* host_dn = nullptr;
+    const char** host_gu = nullptr;        // [NL * NEXP]: its copy in host memory (cache_plan rewrites on a swap)
+    const char** host_dn = nullptr;
     int* slot_of = nullptr;              // [NL * NEXP]: its slot, or -1
     int* owner = nullptr;                // [n_slots]: the expert in it (layer * NEXP + expert)
     unsigned char* ref = nullptr;        // [n_slots]: used since the hand passed (2: by the layer being planned, 3: lent)
@@ -134,6 +137,15 @@ struct ExpertCache {
     int arena_pool = -1;
     int arena_full = 0;                  // every expert in a slot at the start (no FNX_EXPERT_RAM_GIB): nothing lent, nothing out
     int* lent = nullptr;                 // [EC_POOLS]
+};
+
+// The live host-copy tables as the host sees them: a page-locked, mapped mirror of ExpertCache::host_gu/host_dn (host
+// and device pointers coincide under UVA). The kernels read and write the VRAM copy (ec.host_gu/host_dn) and, on a
+// swap, this mirror too; the host reads and writes the mirror and uploads it after its own changes. An expert in a VRAM
+// slot has no host copy (null); the slot is its home and a miss swaps the slot's data with the miss's RAM buffers.
+struct CacheHost {
+    const char** host_gu = nullptr;   // [NL * NEXP]
+    const char** host_dn = nullptr;
 };
 
 struct LayerW {
@@ -279,6 +291,22 @@ struct Model {
     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
     bool arena = false;
     std::vector<double> score;           // [NL * NEXP]
+    // mapped page-locked host blocks the loader made for the routed experts: the nonresident ones (kept) and the
+    // resident ones (freed once the Engine has filled its slots; see Engine::release_slot_host_copies)
+    struct HostBlock { char* p = nullptr; size_t bytes = 0; };
+    struct LayerHost { HostBlock nr_gu, nr_dn, r_gu, r_dn; size_t gu_stride = 0, dn_stride = 0; };
+    std::vector<std::vector<LayerHost>> layer_host;   // [NCARD][NL]
+    std::vector<CacheHost> hcache;                    // [NCARD]: the live host-copy mirror
+    // the runtime host-copy pointers (null: the expert is in a VRAM slot, its home)
+    const char* host_gu(int c, size_t i) const { return hcache[(size_t) c].host_gu[i]; }
+    const char* host_dn(int c, size_t i) const { return hcache[(size_t) c].host_dn[i]; }
+    CacheHost cache_host(int c) const { return hcache[(size_t) c]; }
+    void set_host_copy(int c, size_t i, const char* gu, const char* dn) {
+        hcache[(size_t) c].host_gu[i] = gu;
+        hcache[(size_t) c].host_dn[i] = dn;
+    }
+    void init_host_tables(int c);     // the mirror from ec_host_gu/ec_host_dn (allocated once)
+    void upload_host_tables(int c);   // the mirror to the device copy (ec.host_gu/host_dn)
     explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
     // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
     void choose_residency();

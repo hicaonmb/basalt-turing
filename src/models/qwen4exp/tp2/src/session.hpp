@@ -66,6 +66,7 @@ struct GenStats {
     int prompt_tokens = 0, reused = 0, generated = 0;
     double prompt_ms = 0, decode_ms = 0;
     long drafts_accepted = 0, drafts_offered = 0;
+    long pos_offered[16] = {}, pos_accepted[16] = {};   // per draft position (0-based): offered and stood
     int rounds = 0, lookup_rounds = 0;
     // where decode's time goes: the verify windows' wall and GPU time (the slowest card) and their launches; the draft
     // layer's calls, wall and GPU; commits. The rest of decode_ms is the session's own host work
@@ -83,7 +84,9 @@ struct ReadHints {
 struct CacheStats {
     int checkpoints = 0, parked = 0;
     size_t bytes = 0;
-    long evictions = 0;
+    long evictions = 0, refused = 0;
+    long restores = 0, restored_tokens = 0;
+    double restored_ms_total = 0;
 };
 
 // a conversation's cached states: kv (its whole state; null while it is live on a lane) and its checkpoints (ascending
@@ -98,8 +101,13 @@ struct CachedConv {
 // another
 struct ConvCache {
     std::vector<CachedConv> parked;
-    long clock = 0, evictions = 0;
-    size_t budget = 0;   // bytes of host memory for parked conversations and checkpoints
+    long clock = 0, evictions = 0, refused = 0;
+    long restores = 0, restored_tokens = 0;
+    double restored_ms_total = 0;
+    size_t budget = 0;        // bytes of host memory for parked conversations and checkpoints
+    size_t max_convs = 4;     // at most this many parked conversations (the least recently used go first)
+    // the engine's figures after a park, restore or eviction (its CONV line); restored_tokens < 0: not a restore
+    std::function<void(const CacheStats&, int restored_tokens, double restored_ms)> on_change;
 };
 
 class Session {
@@ -117,7 +125,12 @@ public:
     // Refused (no pool pages or context for it): the engine holds the rows read so far, as after a progress that throws
     void read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress = {},
               const ReadHints& hints = {});
+    // called with (rows read so far, prompt tokens) while a prompt pass runs (the live progress inside a chunk)
+    std::function<void(int, int)> on_read_live;
+    // called after each decode round with the running stats
+    std::function<void(const GenStats&)> on_round;
     CacheStats cache_stats() const;
+    size_t live_bytes() const;   // this session's checkpoints (the parked conversations are the cache's)
     // the conversation to host memory (when the cache has room and it is long enough) and the lane emptied: its K/V
     // pages go back to the pool
     void park();
@@ -143,6 +156,7 @@ private:
     using Conv = CachedConv;
     Conv live_;
     size_t bytes_held() const;
+    void notify(int restored_tokens = -1, double restored_ms = 0.0);
     void evict(size_t need);
     void park_live_();
     void checkpoint(Conv& c);

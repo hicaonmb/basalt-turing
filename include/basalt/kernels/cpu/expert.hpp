@@ -27,6 +27,8 @@ inline constexpr int QKA = 32;      // QK8_1/QK8_0: ACTIVATION elements per scal
 inline constexpr int BB = 18;       // bytes per 64-weight Q2_0 block: 2 fp16-scale + 16 codes
 /// The widest activation one quantized block holds.
 inline constexpr int kActMaxWidth = 2560;
+/// GGML_TYPE_Q4_0 (2): not in this stack's trimmed ggml enum; the blocks a store's Q2_0 down experts are repacked to.
+inline constexpr int kGgmlTypeQ4_0 = 2;
 inline constexpr int MAXC = kActMaxWidth / QKA;   // activation chunks across the widest reduction
 
 // ---- the blob's internal layout (one expert) ----
@@ -96,5 +98,10 @@ void q2_0_gguf_rows_multi_avx2_base(const uint8_t* w, size_t row_bytes, int nblo
 void q2_0_gguf_rows_multi_avx2_vnni(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                     float* const* out, int r0, int r1);
 void act_quant_q8_1_avx2(const float* x, int n, ActQ& a);
+/// Rows [r0, r1) of a Q4_0 matrix (18 bytes per 32 weights, `row_bytes` per row, `nblocks` blocks each; the layout the
+/// store's Q2_0 down experts are repacked to) against `nt` ActQ activations (one 32-value chunk per block): out[t][r].
+/// This CPU stack's ggml dot products have no Q4_0, so the pool calls these rows for a Q4_0 down projection.
+void q4_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
+                               float* const* out, int r0, int r1);
 
 }  // namespace basalt::kernels::cpu

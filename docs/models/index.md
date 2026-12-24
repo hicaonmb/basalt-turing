@@ -3,7 +3,8 @@
 A model is one `.basalt` file, mixture-of-experts or dense. The server reads the architecture from the
 file and picks the chat format, tool syntax and thinking switch. Several models can share one address ([router](../configuration/models.md)).
 [models.json](models.json) lists the same models for programs to read. Qwen4-35B-A3B also has an opt-in two-card
-Turing (TP2, `sm_75`) engine, `bin/basalt-tp2` ([guide](qwen4-35b-a3b-tp2.md)). What each model supports:
+Turing (TP2, `sm_75`) engine, `bin/basalt-tp2` ([guide](qwen4-35b-a3b-tp2.md)), and Qwen3.8-Flash-Next has a
+single-card `sm_75` build of it ([guide](qwen38-flash-next-sm75.md)). What each model supports:
 
 | | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash | Qwen3.8-27B | Qwen4-35B-A3B | Qwen3.6-35B-A3B | Hy4-flash | Inkling 2 Mini | ERNIE-5.5-Flash | Gemma 4 | GLM-5.3-Flash |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

@@ -578,6 +578,11 @@ class EngineControl:
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         clock.live(f[1], f[2])
+                        if len(f) >= 5:                   # a live progress line carries the read's rate too
+                            try:
+                                self.prefill_tok_s_mean = float(f[4])
+                            except ValueError:
+                                pass
                     if not stopped and cancel.is_set():
                         self._send("STOP")
                         stopped = True

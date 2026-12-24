@@ -1,6 +1,7 @@
 // fnx kernels. Quantized dot products are ggml's (vecdotq.cuh) arithmetic in qdot.cuh, the rest follows llama.cpp's qwen4exp graph
 // (src/models/qwen4exp.cpp) operation by operation.
 #include "kernels.hpp"
+#include "cpu_ctl.hpp"
 #include "env.hpp"
 
 #include <cuda_fp16.h>
@@ -518,10 +519,17 @@ __device__ __forceinline__ int kv_owned(int p, int card) {
 
 __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
                                                   AttPart* mz_out, int nq, int q0, int nkv, int kv0, const int* pos0p,
-                                                  const int* __restrict__ cells, const int* __restrict__ n_cells, int card, LaneRows lr) {
+                                                  const int* __restrict__ cells, const int* __restrict__ n_cells, int card, LaneRows lr,
+                                                  int slot) {
     // t: the window's row; its position and pages: its lane's (lr), or the sequence's *pos0p + t
     const int s = blockIdx.x, t = blockIdx.y, kvl = blockIdx.z, i = threadIdx.x, lane = i & 31, warp = i >> 5;
     g = row_pages(g, lr, t);
+    // FNX_KV_STREAM: a lane-batched row's K/V rows are in its lane's host buffer, at this layer's slot
+    if (g.stream && lr.hkv) {
+        const char* hb = reinterpret_cast<const char*>(lr.hkv[t]) + (size_t) slot * g.slot_stride;
+        kc = reinterpret_cast<const __half*>(hb);
+        vc = reinterpret_cast<const __half*>(hb + g.v_off);
+    }
     // the attended positions (local indices on this card): the selection's list, or every owned one up to the row's
     const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * QSA_MAXSEL : nullptr;
     const int ctx = list ? n_cells[t] : kv_owned(row_pos(lr, pos0p, t), card);
@@ -553,9 +561,12 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
         for (int pp = 0; pp < ATT_CH; ++pp) {
             const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
             if (g.q8) {
-                const size_t r = kvq_row(g, pos) + (size_t) kvl * HD + i, sc = kvq_scale(g, pos) + ((size_t) kvl * HD + i) / KV8_GROUP;
-                kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
-                vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
+                const void *kb, *vb;
+                size_t ro, sc0;
+                kvq_loc(g, kc, vc, pos, kb, vb, ro, sc0);
+                const size_t r = ro + (size_t) kvl * HD + i, sc = sc0 + ((size_t) kvl * HD + i) / KV8_GROUP;
+                kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kb)[r] * __half2float(reinterpret_cast<const __half*>(kb)[sc]) : 0.f;
+                vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vb)[r] * __half2float(reinterpret_cast<const __half*>(vb)[sc]) : 0.f;
                 continue;
             }
             const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + i;   // nkv == NKVH: a row holds both heads
@@ -828,7 +839,7 @@ __global__ void k_ple_conv(float* R, const float* gated, const float* normd, con
 
 // ---------------------------------------------------------------- ring sum (LL words: two fp16 values | tag << 32)
 constexpr int RCH = N / NCARD + 1;     // words per slot row (more than a chunk's pairs)
-constexpr int RSTEPS = NCARD - 1;      // receive slots: the reduce hops
+constexpr int RSTEPS = NCARD > 1 ? NCARD - 1 : 1;      // receive slots: the reduce hops
 constexpr int NP = N / 2;          // pairs per row
 // fp32 words: one value | tag per word, pair i at words 2i, 2i + 1
 __device__ __forceinline__ void rput32(unsigned long long* p, float2 v, unsigned tag, unsigned* err) {
@@ -1414,10 +1425,18 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
 }
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
-size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
+size_t att_ring_words() { return (size_t) 2 * (NCARD > 1 ? NCARD - 1 : 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
 size_t qsa_flag_words() { return 2 * 256; }
 int attn_rows() { return ATT_ROWS; }
 int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
+
+// single card: the one partial is the whole softmax, no merge across cards; applies the gate like k_att_merge
+__global__ void __launch_bounds__(HD) k_att_merge_one(const float* qg, const float* part, float* out, int T) {
+    const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const size_t W = HD + 2;
+    const float* p = part + ((size_t) t * NQH + h) * W;
+    out[((size_t) t * NQH + h) * HD + i] = p[i] / p[HD + 1] * sigm(qg[((size_t) t * NQH + h) * 2 * HD + HD + i]);
+}
 
 void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag,
           int call, const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells) {
@@ -1429,21 +1448,22 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     const __half* kc = reinterpret_cast<const __half*>(kc16);
     const __half* vc = reinterpret_cast<const __half*>(vc16);
     cudaStream_t s = (cudaStream_t) st;
-    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
+    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{}, 0);
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    if (NCARD == 1) k_att_merge_one<<<dim3(NQH, T), HD, 0, s>>>(qg, part, out, T);
+    else if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn");
 }
 
 void attn_part_lanes(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, const LaneRows& lr, int T,
-                     float* scratch, void* st, const int* cells, const int* n_cells, int card) {
+                     float* scratch, void* st, const int* cells, const int* n_cells, int card, int slot) {
     if (T > ATT_ROWS) throw std::runtime_error("attn: more rows than its buffers hold");
     if (!lr.pos || !lr.pt) throw std::runtime_error("attn_part_lanes: no lane rows");
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
                                                                        reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
-                                                                       NKVH, 0, nullptr, cells, n_cells, card, lr);
+                                                                       NKVH, 0, nullptr, cells, n_cells, card, lr, slot);
     ck_launch("attn lanes");
 }
 
@@ -1453,6 +1473,11 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
+    if (NCARD == 1) {
+        k_att_merge_one<<<dim3(NQH, T), HD, 0, s>>>(qg, part, out, T);
+        ck_launch("attn finish (single card)");
+        return;
+    }
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn finish");
@@ -1466,10 +1491,10 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
 #if !FNX_HIP && FNX_ARCH >= 75
     // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP keeps the f16 kernel
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
-    const bool i8 = i8_env >= 0 ? i8_env != 0 : (FNX_ARCH >= 80 && attn_i8_default());
+    const bool i8 = i8_env >= 0 ? i8_env != 0 : ((FNX_ARCH >= 80 || (!FNX_Q4LITE && FNX_ARCH >= 75)) && attn_i8_default());
     if (i8 && g.q8) {
-#if FNX_ARCH < 80
-        if (i8_env != 2 && AI_G == 8 && work && work_bytes >= 64 * 1024) {
+#if FNX_ARCH < 80 && AI_G == 8
+        if (i8_env != 2 && work && work_bytes >= 64 * 1024) {
             const int u_cap = AU_TGRP * QSA_MAXSEL;
             const size_t per_grp = (size_t) u_cap * 5 + 16;
             const int max_grp = (int) (work_bytes / per_grp);
@@ -1641,9 +1666,29 @@ __global__ void k_ring_big_out(Ring r, float* x, int T, const unsigned* tagp, in
 size_t ring_in_words(int rows) { return (size_t) 2 * RSTEPS * rows * RCH * 2; }
 size_t ring_ag_words(int rows) { return (size_t) 2 * rows * N * 2; }
 
+// single card: the window's sum of one card is the addend itself; with a MoE part the addend is the routed experts'
+// weighted rows plus the gated shared row, the reduction the multi-card ring would otherwise do
+__global__ void k_ring_one(float* x, int T, RingMoe m) {
+    const int n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
+    for (int e = tid; e < T * NP; e += n) {
+        const int t = e / NP, p = e % NP;
+        const float2 v = ring_x2(x, m, T, t, p);
+        x[(size_t) t * N + 2 * p] = v.x;
+        x[(size_t) t * N + 2 * p + 1] = v.y;
+    }
+}
+
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m) {
     ring_call_check(call, "ring_sum");
     if (T > r.rows) throw std::runtime_error("ring_sum: more rows than the ring's buffers hold");
+    if (NCARD == 1) {
+        if (m.part) {
+            const int grid = std::max(4, std::min(240, (T * NP + 255) / 256));
+            k_ring_one<<<grid, 256, 0, (cudaStream_t) st>>>(x, T, m);
+            ck_launch("ring_sum (single card)");
+        }
+        return;
+    }
     if (r.flags && T > MAXT) {
         if (r.f32) throw std::runtime_error("ring_sum: the chunk ring carries fp16 only");
         const int grid = std::min(RB_BLOCKS, std::max(4, (T * NP / NCARD + 255) / 256));
@@ -1801,8 +1846,19 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append(float* qg, float* k, co
     if (g.q8) {
         static_assert(KV8_GROUP == 32 && HD % 32 == 0, "a group per warp");
         const float d = wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
-        reinterpret_cast<int8_t*>(cache)[kvq_row(g, r) + e] = (int8_t) roundf(x * id);
-        if ((e & 31) == 0) cache[kvq_scale(g, r) + e / KV8_GROUP] = __float2half_rn(d);
+        const int8_t q = (int8_t) roundf(x * id);
+        const __half hd = __float2half_rn(d);
+        reinterpret_cast<int8_t*>(cache)[kvq_row(g, r) + e] = q;
+        if ((e & 31) == 0) cache[kvq_scale(g, r) + e / KV8_GROUP] = hd;
+        if (g.cached && g.cmap) {   // its block is resident: keep the cache slot's row in step with the host row
+            const int sl = g.cmap[r >> 2];
+            if (sl >= 0) {
+                __half* cb = is_k ? reinterpret_cast<__half*>(g.ck) : reinterpret_cast<__half*>(g.cv);
+                const size_t off = (size_t) sl * (4 * g.pos_stride) + (size_t) (r & 3) * g.pos_stride;
+                reinterpret_cast<int8_t*>(cb)[off + e] = q;
+                if ((e & 31) == 0) cb[(off + (size_t) NKVH * HD) / 2 + e / KV8_GROUP] = hd;
+            }
+        }
         return;
     }
     cache[kvp_row(g, r) + e] = __float2half_rn(x);
@@ -1874,33 +1930,132 @@ __global__ void k_route_trace(const int* topi, int n, int layer, unsigned* trace
 }  // namespace
 namespace {
 // the plan alone (cache_plan, moe.cuh), one warp
-__global__ void __launch_bounds__(32) k_cache_plan(const Job* jobs, const int* njobs, int layer, ExpertCache ec, int* list) {
-    cache_plan(jobs, njobs[0], layer, ec, list);
+__global__ void __launch_bounds__(32) k_cache_plan(const Job* jobs, const int* njobs, int layer, ExpertCache ec, int* list, CacheHost hc) {
+    cache_plan(jobs, njobs[0], layer, ec, list, nullptr, nullptr, 0, hc);
 }
-// the listed experts' matrices (gu_bytes and dn_bytes each, multiples of 16: the layer's) from their host copies to
-// their slots in pool p
+// the listed experts' matrices (gu_bytes and dn_bytes each, multiples of 16: the layer's) moved between their host
+// buffers and their slots in pool p: each entry swaps the slot's old data into the expert's host buffers (old >= 0),
+// or copies them into an empty slot (old < 0)
 __global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const int* list, size_t gu_bytes, size_t dn_bytes) {
-    const int n = list[0];
+    const int n = list[0], cap = ec.n[p];
     const size_t ug = gu_bytes / 16, per = ug + dn_bytes / 16;
+    const int* oldl = list + 1 + cap;
+    const char* const* bp = reinterpret_cast<const char* const*>(list + 2 + 2 * cap);
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) n * per; i += (size_t) gridDim.x * blockDim.x) {
         const int k = (int) (i / per);
         const size_t o = i % per;
-        const int g = list[1 + k];
+        const int g = list[1 + k], old = oldl[k];
         char* at = ec.pool[p] + (size_t) (ec.slot_of[g] - ec.s0[p]) * ec.slot_bytes[p];
-        if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
-        else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
+        const bool gu = o < ug;
+        const size_t j = gu ? o : o - ug;
+        uint4* dst = reinterpret_cast<uint4*>(gu ? at : at + ec.dn_off[p]) + j;
+        uint4* hb = reinterpret_cast<uint4*>(const_cast<char*>(gu ? bp[k] : bp[cap + k])) + j;
+        if (old >= 0) {
+            const uint4 a = *hb, b = *dst;
+            *dst = a;
+            *hb = b;
+        } else {
+            *dst = *hb;
+        }
     }
 }
 }  // namespace
-void cache_copy(const ExpertCache& ec, int p, const int* list, void* st) {
-    k_cache_copy<<<640, 256, 0, (cudaStream_t) st>>>(ec, p, list, ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]);
+void cache_copy(const ExpertCache& ec, int p, const int* list, void* st, int blocks) {
+    k_cache_copy<<<blocks, 256, 0, (cudaStream_t) st>>>(ec, p, list, ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]);
     ck_launch("cache_copy");
 }
-void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs, const int* njobs) {
+// FNX_DEC_SPLIT: the window's jobs into the hit (miss[j] == 0) and miss (miss[j] == 1) lists, their counts into nj_h / nj_m
+// (one block: a window has at most MAXT * TOPK jobs). FNX_CPU_SHARE's CPU jobs (miss[j] == 2) are in neither: the host computes them
+__global__ void __launch_bounds__(256) k_split_jobs(const Job* __restrict__ gu, const Job* __restrict__ dn, const int* __restrict__ njobs,
+                                                    const unsigned char* __restrict__ miss, Job* __restrict__ gu_h, Job* __restrict__ dn_h,
+                                                    int* __restrict__ nj_h, Job* __restrict__ gu_m, Job* __restrict__ dn_m, int* __restrict__ nj_m) {
+    __shared__ int cnt[2];
+    const int tid = threadIdx.x;
+    if (tid == 0) cnt[0] = cnt[1] = 0;
+    __syncthreads();
+    const int nj = njobs[0];
+    if (tid < nj && miss[tid] != 2) {
+        const int c = miss[tid] ? 1 : 0;
+        const int pos = atomicAdd(&cnt[c], 1);
+        if (c) gu_m[pos] = gu[tid], dn_m[pos] = dn[tid];
+        else gu_h[pos] = gu[tid], dn_h[pos] = dn[tid];
+    }
+    __syncthreads();
+    if (tid == 0) nj_h[0] = cnt[0], nj_m[0] = cnt[1];
+}
+// FNX_CPU_SHARE: the MoE input rows (f32) into the control block's act buffer (mapped host memory), system-visible
+__global__ void k_cpu_act(const float4* __restrict__ x, float4* __restrict__ dst, int n4) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) dst[i] = x[i];
+    __threadfence_system();
+}
+void cpu_act_copy(const float* x, float* dst_dev, int n, void* st) {
+    const int n4 = n / 4;
+    k_cpu_act<<<(n4 + 255) / 256, 256, 0, (cudaStream_t) st>>>((const float4*) x, (float4*) dst_dev, n4);
+    ck_launch("cpu_act_copy");
+}
+// FNX_CPU_SHARE: waits for the host's CPU rows of the layer (done[layer] == epoch, written after the rows are in out[layer & 1]),
+// then copies the CPU-computed pair rows into part (unweighted: the ring applies topw as for any other row). The flags
+// are read one per thread into shared memory (the old per-thread byte loop over the mapped host row cost ~3.5 us a
+// pair of serialized PCIe reads: 37 us a layer at T=1, 140 us at T=4) and the rows copied as 16-byte system loads.
+__global__ void __launch_bounds__(256) k_cpu_merge(float* __restrict__ part, CpuCtl* __restrict__ ctl, int layer, int P, int N,
+                                                   unsigned* __restrict__ err) {
+    __shared__ unsigned char fl[CS_MAXP];
+    __shared__ int any_cpu;
+    const int tid = threadIdx.x;
+    for (int e = tid; e < P; e += blockDim.x) fl[e] = *(volatile const unsigned char*) &ctl->flag[layer][e];
+    if (tid == 0) any_cpu = 0;
+    __syncthreads();
+    for (int e = tid; e < P; e += blockDim.x)
+        if (fl[e] == 2) any_cpu = 1;
+    __syncthreads();
+    if (!any_cpu) {
+        if (tid == 0) *(volatile unsigned*) &ctl->dbg_spin[layer] = 0u;
+        return;
+    }
+    if (tid == 0) {
+        const int epoch = *(volatile const int*) &ctl->epoch;
+        const long long t0 = clock64();
+        while (*(volatile const int*) &ctl->done[layer] != epoch) {
+            __nanosleep(64);
+            if (clock64() - t0 > 4000000000LL) {
+                atomicOr(err, 8u);
+                break;
+            }
+        }
+        *(volatile unsigned*) &ctl->dbg_spin[layer] = (unsigned) (clock64() - t0);
+    }
+    __syncthreads();
+    __threadfence_system();
+    const int par = layer & 1;
+    const int n4 = N / 4;
+    for (int e = 0; e < P; ++e) {
+        if (fl[e] != 2) continue;
+        const uint4* s4 = reinterpret_cast<const uint4*>(ctl->out[par] + (size_t) e * N);
+        uint4* d4 = reinterpret_cast<uint4*>(part + (size_t) e * N);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            uint4 v;
+            asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(s4 + i));
+            d4[i] = v;
+        }
+    }
+}
+void cpu_merge(float* part, CpuCtl* ctl, int layer, int P, int N, unsigned* err, void* st) {
+    k_cpu_merge<<<1, 256, 0, (cudaStream_t) st>>>(part, ctl, layer, P, N, err);
+    ck_launch("cpu_merge");
+}
+void split_jobs(const Job* gu, const Job* dn, const int* njobs, const unsigned char* miss, Job* gu_h, Job* dn_h, int* nj_h, Job* gu_m,
+                Job* dn_m, int* nj_m, void* st) {
+    k_split_jobs<<<1, 256, 0, (cudaStream_t) st>>>(gu, dn, njobs, miss, gu_h, dn_h, nj_h, gu_m, dn_m, nj_m);
+    ck_launch("split_jobs");
+}
+void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, CacheHost hc, int* list, void* st,
+               const Job* jobs, const int* njobs) {
     const int p = ec.pool_of[layer];
     if (gu_stride != ec.dn_off[p] || ec.dn_off[p] + dn_stride != ec.slot_bytes[p])
         throw std::runtime_error("moe_cache: the layer's experts are not its pool's size");
-    if (jobs) k_cache_plan<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list);
+    if (jobs) k_cache_plan<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list, hc);
     k_cache_copy<<<160, 256, 0, (cudaStream_t) st>>>(ec, p, list, gu_stride, dn_stride);
     ck_launch("moe_cache");
 }
@@ -1933,6 +2088,31 @@ void arena_slots(const ExpertCache& ec, int from, int to, void* st) {
     k_arena_slots<<<64, 256, 0, (cudaStream_t) st>>>(ec, from, to);
     ck_launch("arena_slots");
 }
+namespace {
+// the arena pool's slots [from, to) lent to the prompt path's stages (their experts to RAM, ref 3: never victims), or
+// [to, from) given back (empty, ref 0); unlike arena_slots the lent count (ec.lent) and the hand stay untouched
+__global__ void k_arena_tail(ExpertCache ec, int from, int to) {
+    const int p = ec.arena_pool, s0 = ec.s0[p];
+    const bool lend = to > from;
+    for (int i = (lend ? from : to) + blockIdx.x * blockDim.x + threadIdx.x; i < (lend ? to : from); i += gridDim.x * blockDim.x) {
+        const int s = s0 + i;
+        if (const int o = ec.owner[s]; o >= 0) {
+            ec.slot_of[o] = -1;
+            ec.ep_gu[o] = ec.host_gu[o];
+            ec.ep_dn[o] = ec.host_dn[o];
+        }
+        ec.owner[s] = -1;
+        ec.ref[s] = lend ? 3 : 0;
+    }
+}
+}  // namespace
+void arena_tail(const ExpertCache& ec, int from, int to, void* st) {
+    if (ec.arena_pool < 0 || from < 0 || to < 0 || from > ec.n[ec.arena_pool] || to > ec.n[ec.arena_pool])
+        throw std::runtime_error("arena_tail: slots out of range");
+    if (from == to) return;
+    k_arena_tail<<<64, 256, 0, (cudaStream_t) st>>>(ec, from, to);
+    ck_launch("arena_tail");
+}
 void route_trace(const int* topi, int n, int layer, unsigned* trace, unsigned long long* len, unsigned long long cap, void* st) {
     k_route_trace<<<(n + 255) / 256, 256, 0, (cudaStream_t) st>>>(topi, n, layer, trace, len, cap);
     ck_launch("route_trace");
@@ -1957,6 +2137,180 @@ bool kv_q8() {
         return !s || !std::strcmp(s, "1");
     }();
     return q8;
+}
+// FNX_KV_STREAM=1: K/V rows in page-locked host memory, streamed over PCIe; the pool pages hold only the pooled QSA keys.
+// Single card and int8 K/V only (f16 streaming is not laid out).
+bool kv_stream() {
+    static const bool s = [] {
+        const char* e = std::getenv("FNX_KV_STREAM");
+        if (!e || !std::strcmp(e, "0")) return false;
+        if (std::strcmp(e, "1")) throw std::runtime_error(std::string("FNX_KV_STREAM: 0 or 1, not '") + e + "'");
+        if (NCARD != 1) throw std::runtime_error("FNX_KV_STREAM: single card only");
+        if (!kv_q8()) throw std::runtime_error("FNX_KV_STREAM: int8 K/V only (FNX_KV8=1)");
+        return true;
+    }();
+    return s;
+}
+namespace {
+// decode block cache (kernels.hpp): exclusive prefix sum of one int per thread over the resolve block
+__device__ int kv_block_scan(int v, int* warp_sums, int& total) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int x = v;
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) warp_sums[w] = x;
+    __syncthreads();
+    if (w == 0) {
+        int t = warp_sums[lane];
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, t, o);
+            if (lane >= o) t += y;
+        }
+        warp_sums[lane] = t;
+    }
+    __syncthreads();
+    total = warp_sums[31];
+    const int excl = x - v + (w > 0 ? warp_sums[w - 1] : 0);
+    __syncthreads();
+    return excl;
+}
+// one block: a resident block gets this call's epoch and its clock reference bit, a missing block is claimed once
+// (map -1 -> -2) into the miss list; then one victim slot per miss from a CLOCK sweep that never takes a slot this
+// call uses, and the table is re-pointed (old block -> -1, new block -> slot). Dense rows (n_cells < 0) claim their
+// whole prefix's blocks (NCARD == 1 owns every position)
+__global__ void __launch_bounds__(KV_CACHE_RT) k_kv_resolve(KvBlockCache c, int slot, const int* __restrict__ cells,
+                                                            const int* __restrict__ n_cells, const int* __restrict__ pos0p, int T) {
+    int* cmap = c.map + (size_t) slot * c.max_blocks;
+    int* sblock = c.slot_block + (size_t) slot * c.slots;
+    int* sstamp = c.slot_stamp + (size_t) slot * c.slots;
+    int* sref = c.slot_ref + (size_t) slot * c.slots;
+    int* ctl = c.ctl + (size_t) slot * 16;
+    int* mblock = c.miss_block + (size_t) slot * c.slots;
+    int* mslot = c.miss_slot + (size_t) slot * c.slots;
+    __shared__ int s_nmiss, s_cut;
+    __shared__ int warp_sums[32];
+    const int epoch = ctl[0] + 1;
+    if (threadIdx.x == 0) s_nmiss = 0;
+    __syncthreads();
+    const int p0 = *pos0p;
+    auto claim = [&](int b) {
+        const int sl = cmap[b];
+        if (sl >= 0) {
+            sstamp[sl] = epoch;
+            sref[sl] = 1;
+        } else if (sl == -1 && atomicCAS(&cmap[b], -1, -2) == -1) {
+            const int k = atomicAdd(&s_nmiss, 1);
+            if (k < c.slots) mblock[k] = b;
+            else {   // more misses than slots: leave it unmapped (the attention falls back to the host rows)
+                cmap[b] = -1;
+                ctl[3] = 1;
+            }
+        }
+    };
+    for (int t = 0; t < T; ++t) {
+        const int nc = n_cells[t];
+        if (nc >= 0) {
+            const int* row = cells + (size_t) t * QSA_MAXSEL;
+            for (int i = threadIdx.x; i < nc; i += KV_CACHE_RT) claim(row[i] >> 2);
+        } else {
+            const int nb = (p0 + t + 4) >> 2;
+            for (int b = threadIdx.x; b < nb; b += KV_CACHE_RT) claim(b);
+        }
+    }
+    __syncthreads();
+    const int need = s_nmiss < c.slots ? s_nmiss : c.slots;
+    const int n = c.slots;
+    int hand = ctl[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += KV_CACHE_RT) {
+        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const bool mine = sstamp[j] == epoch;
+        const bool cand = !mine && (sblock[j] < 0 || sref[j] == 0);
+        int total = 0;
+        const int rank = kv_block_scan(cand ? 1 : 0, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0) s_cut = KV_CACHE_RT;
+        __syncthreads();
+        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            mslot[got + rank] = j;
+            sstamp[j] = epoch;
+        } else if (threadIdx.x < cut && !mine) {
+            sref[j] = 0;
+        }
+        got += total < want ? total : want;
+        hand = (int) (((long long) hand + cut) % n);
+        __syncthreads();
+    }
+    const int placed = got < need ? got : need;
+    for (int k = threadIdx.x; k < need; k += KV_CACHE_RT) {
+        const int b = mblock[k];
+        if (k >= placed) {
+            cmap[b] = -1;
+            continue;
+        }
+        const int sl = mslot[k];
+        const int old = sblock[sl];
+        if (old >= 0) cmap[old] = -1;
+        sblock[sl] = b;
+        sstamp[sl] = epoch;
+        sref[sl] = 1;
+        cmap[b] = sl;
+    }
+    if (threadIdx.x == 0) {
+        ctl[0] = epoch;
+        ctl[1] = hand;
+        ctl[2] = placed;
+        if (placed < need) ctl[3] = 1;
+        unsigned long long* ctr = reinterpret_cast<unsigned long long*>(ctl + 4);
+        ctr[0] += (unsigned long long) placed;
+        ctr[2] += 1ull;
+    }
+}
+// one block per missed block (grid-stride): its K and V runs (4 positions each) from the lane's host rows into the slot
+__global__ void __launch_bounds__(128) k_kv_cache_copy(KvBlockCache c, int slot, const char* __restrict__ hk, const char* __restrict__ hv) {
+    const int need = c.ctl[(size_t) slot * 16 + 2];
+    const int* mblock = c.miss_block + (size_t) slot * c.slots;
+    const int* mslot = c.miss_slot + (size_t) slot * c.slots;
+    const size_t bb = c.block_bytes;
+    char* ck = c.kv + (size_t) slot * 2 * (size_t) c.slots * bb;
+    char* cv = ck + (size_t) c.slots * bb;
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const int b = mblock[k], sl = mslot[k];
+        const uint4* sk = reinterpret_cast<const uint4*>(hk + (size_t) b * bb);
+        const uint4* sv = reinterpret_cast<const uint4*>(hv + (size_t) b * bb);
+        uint4* dk = reinterpret_cast<uint4*>(ck + (size_t) sl * bb);
+        uint4* dv = reinterpret_cast<uint4*>(cv + (size_t) sl * bb);
+        for (int i = threadIdx.x; i < (int) (bb / 16); i += blockDim.x) {
+            dk[i] = sk[i];
+            dv[i] = sv[i];
+        }
+    }
+}
+void kv_memset(void* p, int v, size_t n, cudaStream_t s, const char* what) {
+    const cudaError_t e = cudaMemsetAsync(p, v, n, s);
+    if (e != cudaSuccess) throw std::runtime_error(std::string("kv cache: ") + what + ": " + cudaGetErrorString(e));
+}
+}  // namespace
+void kv_cache_reset(const KvBlockCache& c, void* st) {
+    if (!c.slots) return;
+    cudaStream_t s = (cudaStream_t) st;
+    kv_memset(c.map, 0xff, (size_t) KVP_SLOTS * c.max_blocks * sizeof(int), s, "map");
+    kv_memset(c.slot_block, 0xff, (size_t) KVP_SLOTS * c.slots * sizeof(int), s, "slot blocks");
+    kv_memset(c.slot_stamp, 0, (size_t) KVP_SLOTS * c.slots * sizeof(int), s, "slot stamps");
+    kv_memset(c.slot_ref, 0, (size_t) KVP_SLOTS * c.slots * sizeof(int), s, "slot refs");
+    kv_memset(c.ctl, 0, (size_t) KVP_SLOTS * 16 * sizeof(int), s, "ctl");
+}
+void kv_cache_resolve(const KvBlockCache& c, int slot, const char* host_k, const char* host_v, const int* cells,
+                      const int* n_cells, const int* pos0, int T, void* st) {
+    if (!c.slots) return;
+    cudaStream_t s = (cudaStream_t) st;
+    k_kv_resolve<<<1, KV_CACHE_RT, 0, s>>>(c, slot, cells, n_cells, pos0, T);
+    k_kv_cache_copy<<<64, 128, 0, s>>>(c, slot, host_k, host_v);
+    ck_launch("kv cache resolve");
 }
 void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st) {
     k_kv_append<<<dim3(1, T), 256, 0, (cudaStream_t) st>>>(k, v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card,
@@ -2176,7 +2530,7 @@ namespace fnx {
 #if FNX_KPART == 8
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec, int layer, int* list, const Q8S* sh_gu, int sh_rows, const void* sh_y,
-                  float* sh_out) {
+                  float* sh_out, unsigned char* miss, CpuCtl* ctl, int cpu_pct, CacheHost hc) {
     cudaStream_t s = (cudaStream_t) st;
     ShexpUp su;
     if (sh_gu) {
@@ -2193,7 +2547,7 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
     unsigned* counter = (unsigned*) (njobs + 1);
     const ExpertCache none{};
     if (ec && (layer < 0 || layer >= NL || !list)) throw std::runtime_error("router_route: a cache plan needs its layer and list");
-#define FNX_RR(t) k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su)
+#define FNX_RR(t) k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, miss, ctl, cpu_pct, hc)
     switch (T) {
         case 1: FNX_RR(1); break;
         case 2: FNX_RR(2); break;
@@ -2390,16 +2744,23 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
         if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
         q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
     } else {
+        // FNX_Q8S_R=1|2|4: rows per warp of every dense matrix (0: the rows heuristic below)
+        static const long long ro = env_int("FNX_Q8S_R", 0);
+        // FNX_Q8S_R2MIN: row count from which two rows a warp is used (the 4096 default leaves ssm_out at one)
+        static const int r2min = (int) env_int("FNX_Q8S_R2MIN", 4096);
+        if (ro == 1) q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
+        else if (ro == 2) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+        else if (ro == 4) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
 #if FNX_27B
         // up to 4 rows by the window (the 27B's windows, bin/s27_run S27_BENCH=1: 1 row 19.4 -> 18.3 ms, 4 rows
         // 24.5 -> 22.3), past that by the matrix (5 to 16 rows: choosing by the window was no faster)
-        if (T <= 2) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+        else if (T <= 2) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
         else if (T <= 4) q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
         else if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
 #else
-        if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        else if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
 #endif
-        else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+        else if (rows >= r2min) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
         else q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
     }
     ck_launch("q8s_gemv");

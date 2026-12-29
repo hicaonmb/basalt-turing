@@ -1,7 +1,6 @@
 """The engine's control channel: VRAM, sleep and wake, traces, image and video encoding, and control lines."""
 from __future__ import annotations
 
-import os
 import queue
 import subprocess
 import threading
@@ -10,6 +9,7 @@ import time
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import suspend
 from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
+from serve.engine.media_file import enc_path
 from serve.util import vram
 from serve.engine.process_lines import request_err
 
@@ -18,15 +18,7 @@ _WAKE = object()
 
 
 def _enc_path(path) -> str:
-    """Keep simple paths and quote path fields that the engine would split."""
-    text = os.fspath(path)
-    if not isinstance(text, str):
-        raise TypeError("image encoder paths must be text")
-    if "\r" in text or "\n" in text or "\0" in text:
-        raise ValueError("image encoder paths cannot contain CR, LF or NUL")
-    if not any(ch.isspace() or ch == '"' for ch in text):
-        return text
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return enc_path(path, label="image encoder")
 
 
 class WakeEvent(threading.Event):
@@ -88,8 +80,8 @@ class ProgressDeadline:
     not that the request is moving.  PP and PL carry the prompt's absolute position
     (`generate/adapter.cpp`: `base + n`), so neither can legitimately move backwards within a
     request: a repeated, lower or alternating position is not progress.  Only progress moves
-    the deadline; `batch_progress`, the moment another slot's window ended, remains progress
-    while this request waits.
+    the deadline; `batch_progress`, the moment another slot's window ended or a prompt read moved
+    past its high-water position, remains progress while this request waits.
     """
 
     def __init__(self, silence_s, prompt_len: int = 0, now=None) -> None:
@@ -188,7 +180,8 @@ def slot_progress(line: str) -> bool:
     """Whether a batch slot line is genuine shared progress: a token-bearing BT window or a BDONE completion.
 
     BP carries the logprobs for a BT that follows, and an empty BT carries no tokens: neither proves a slot moved, so
-    neither refreshes the shared `batch_progress` a waiting request uses as progress.
+    neither refreshes the shared `batch_progress` a waiting request uses as progress.  The prompt read's own PP and PL
+    lines refresh it too, from the control reader, which knows their high-water positions (`_read_moved`).
     """
     if line.startswith("BT "):
         return len(line.split()) >= 3
@@ -352,17 +345,17 @@ class EngineControl:
         it did not answer in time. Stale answers are drained before the send, but an earlier call that timed out
         can still have its dump finish during this one: the engine drops a TRACE while one is outstanding, so this
         call then returns that earlier dump's path - a fresh dump all the same."""
+        run = self._run
         if not self.alive():
             raise EngineDied("the engine is not running")
         with self.trace_lock:
-            q = self.trace_q   # one queue serves the whole call: the None a restart's old pump puts reaches this
-                               # waiter through the queue it took before the send (EngineDied, not a timeout)
+            q = run.trace_q
             while True:                                   # an earlier call's late answer is not this one's
                 try:
                     q.get_nowait()
                 except queue.Empty:
                     break
-            self._send("TRACE")
+            self._send("TRACE", target=(run.proc, run.wlock))
             deadline = time.monotonic() + timeout
             while True:
                 left = deadline - time.monotonic()
@@ -385,37 +378,44 @@ class EngineControl:
         (nothing is written on the way), and answers {"conversations", "ram_mib", "disk_conversations", "disk_mib"}.
         The line goes over stdin like STOP, so neither the service FIFO nor the control lines are held: no request in
         flight is touched, and the engine runs it once the request it is on has ended (between two batch windows when
-        slots decode). One at a time. TimeoutError when it did not answer in time; it is then still queued and runs
-        when the engine reaches it. The engine's refusal comes back as its ValueError."""
-        if not self.alive():
-            raise EngineDied("the engine is not running")
+        slots decode). A timed-out command remains queued. A retry first waits for its reply within the same
+        timeout, without sending another command if that wait expires. A refusal raises ValueError."""
         with self.cache_lock:
-            q = self.cache_q
-            while True:                                   # an earlier call's late answer is not this one's
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    break
-            self._send("CACHE CLEAR")
+            run = self._run
+            if run.proc is None or run.ended or run.proc.poll() is not None:
+                raise EngineDied("the engine is not running")
             deadline = time.monotonic() + timeout
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise TimeoutError("the engine did not answer the CACHE CLEAR command")
+
+            def reply(previous=False):
                 try:
-                    line = q.get(timeout=left)
+                    line = run.cache_q.get(timeout=max(0, deadline - time.monotonic()))
                 except queue.Empty:
+                    if previous:
+                        raise TimeoutError("the previous CACHE CLEAR is still pending; no new clear sent") from None
                     raise TimeoutError("the engine did not answer the CACHE CLEAR command") from None
+                run.cache_pending = False
                 if line is None:
                     raise EngineDied("the engine ended")
-                line = line.strip()
-                if line.startswith("CACHE ERR"):
-                    raise ValueError(line[len("CACHE ERR"):].strip() or "the engine refused to clear the cache")
-                out = {}
-                for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
-                    out[k] = int(v) if v.isdigit() else v
-                return out
+                return line.strip()
+
+            if run.cache_pending:
+                reply(previous=True)                    # even an error belongs to the previous caller
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("the previous CACHE CLEAR used the timeout; no new clear sent")
+            run.cache_pending = True
+            try:
+                self._send("CACHE CLEAR", target=(run.proc, run.wlock))
+            except EngineDied:
+                run.cache_pending = False
+                raise
+            line = reply()
+            if line.startswith("CACHE ERR"):
+                raise ValueError(line[len("CACHE ERR"):].strip() or "the engine refused to clear the cache")
+            out = {}
+            for kv in line.split()[1:]:
+                k, _, v = kv.partition("=")
+                out[k] = int(v) if v.isdigit() else v
+            return out
 
     ENC_TIMEOUT_S = 300.0
 
@@ -429,7 +429,7 @@ class EngineControl:
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
         `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
-        return self._encode(f"ENCV {video} {out} {words}".rstrip(), 1, "video", timeout)[0]
+        return self._encode(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip(), 1, "video", timeout)[0]
 
     def _retire(self, why: str) -> None:
         """End the engine after an encode timeout: a late reply leaves the command stream unsafe to
@@ -486,14 +486,12 @@ class EngineControl:
 
     def _wlock(self) -> threading.Lock:
         """The lock serializing writes, flushes and closes on `self.proc.stdin` (also for bare test instances)."""
-        lock = self.__dict__.get("wlock")
-        if lock is None:
-            lock = self.__dict__.setdefault("wlock", threading.Lock())
-        return lock
+        return self.wlock
 
     def _send(self, text: str, *, target=None):
         try:
-            proc, lock = (self.proc, self._wlock()) if target is None else target
+            run = self._run
+            proc, lock = (run.proc, run.wlock) if target is None else target
             with lock:
                 proc.stdin.write(text + "\n")
                 proc.stdin.flush()
@@ -555,6 +553,8 @@ class EngineControl:
                     lp = logprob_line(line.split()[1:])
                     continue
                 if line.startswith("T "):
+                    if self.progress is not None:
+                        self._end_read()
                     clock.token()
                     on_token(logprob_token(int(line[2:]), lp))
                     lp = None
@@ -567,7 +567,8 @@ class EngineControl:
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self._note_read(f)
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
-                        clock.pp(f[1], self.prefill_tok_s_mean or 0.0)
+                        if clock.pp(f[1], self.prefill_tok_s_mean or 0.0):
+                            self._read_moved()
                     if not stopped and cancel.is_set():
                         # stop during the prompt read, not after the first token
                         self._send("STOP")
@@ -577,7 +578,8 @@ class EngineControl:
                     self._note_live(line)
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                        clock.live(f[1], f[2])
+                        if clock.live(f[1], f[2]):
+                            self._read_moved()
                     if not stopped and cancel.is_set():
                         self._send("STOP")
                         stopped = True
@@ -588,16 +590,19 @@ class EngineControl:
                     if len(f) > 1 and f[1].isdigit():
                         clock.resume(f[1])
                 elif line.startswith("DONE"):
+                    self._end_read()
                     self._parse_done(line)
                     self._last_done = line
                 elif line.startswith("BWAIT "):             # no KV room for the admission now: nothing ran
+                    self._end_read()
                     self._ctl_result = ("wait",)
                     return
                 elif line.startswith("BADM "):
                     f = line.split()
                     # BADM <slot> 1: continues, the admission's token already sent; 2: continues, no token yet (the slot's
                     # first window makes it); 0: done
-                    self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"), len(f) >= 3 and f[2] == "2")
+                    self._end_read()
+                    self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"))
                     return
                 elif line.startswith("YIELDED "):            # <slot> <tokens read> after BYIELD
                     f = line.split()
@@ -613,7 +618,18 @@ class EngineControl:
             detach_cancel()
             detach_stop()
 
-    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None):
+    def _read_moved(self) -> None:
+        """The prompt read went past its high-water position: shared progress for the running slots.
+
+        A slot that waits behind a read gets no window of its own until the read ends: one preempted for the read's
+        KV room resumes only after it, and a model that reads between rounds (prefill_beside_rows) runs none while a
+        chunk reads. A read longer than the silence allowance would otherwise expire that slot's deadline and end an
+        engine that is still reading (#3462). Only a position past the read's high-water mark counts, as for the
+        read's own deadline.
+        """
+        self.batch_progress = time.monotonic()
+
+    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None, *, state=None):
         """Drain through the reply, retiring the child if the control stream goes quiet before its terminator."""
         proc, lines = self.proc, self.lines
         silence = float(self.silence_s or 0)
@@ -634,6 +650,6 @@ class EngineControl:
                 return None
             heard = time.monotonic()
             if line.startswith("DONE"):
-                self._parse_done(line)
+                self._parse_done(line, state=state)
             if line.startswith(until) or line.startswith("ERR"):
                 return line

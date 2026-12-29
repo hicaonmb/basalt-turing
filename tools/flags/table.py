@@ -1,10 +1,11 @@
 """What makes data/flags.toml a valid table: `problems()` names every entry that breaks a rule."""
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
-from serve.flag_table import SECTIONS, facts, help_blocks, spelling
+from serve.flag_table import SECTIONS, facts, help_blocks, risky, spelling
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRY_KEYS = {"flag", "help", "help_in", "doc", "doc_in"}
@@ -17,14 +18,14 @@ TYPES = {
                "answer-room", "cost", "video-tokens"},
 }
 FLAG_KEYS = {
-    "engine": {"value", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
-               "models", "except", "label", "short", "command"},
+    "engine": {"value", "form", "eq", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
+               "models", "except", "label", "short", "command", "by_hand"},
     "bench": {"value", "form", "eq", "type", "choices", "default", "error", "forward", "section"},
     "launcher": {"value", "eq", "type", "path", "forward"},
     "server": {"value", "type", "action", "const", "choices", "max", "default", "default_none", "scope", "path",
-               "hidden", "forward"},
+               "hidden", "forward", "by_hand"},
 }
-FORMS = {"optional", "two", "list"}
+FORMS = {"optional", "list"}
 SCOPES = {"server", "entry", "model-entry", "command-line"}
 ACTIONS = {"switch", "append", "on-off", "optional"}
 DOC_KEYS = {"where", "binary", "type", "default", "text"}
@@ -69,14 +70,18 @@ def problems(table: dict, models: list[str]) -> list[str]:
                 out.append(f"{where}: a count names its limit, i32 or mib")
             if "form" in flag and flag["form"] not in FORMS:
                 out.append(f"{where}: form is {' or '.join(sorted(FORMS))}")
-            if flag.get("form") == "two" and len(flag.get("parts", [])) != 2:
-                out.append(f"{where}: a flag of two values names its parts")
             for k in ("models", "except", "min_models"):
                 for m in flag.get(k, []):
-                    if m not in models:
+                    # This fork ships only some of upstream's models; the upstream table still names the rest.
+                    if m not in models and not os.environ.get("BASALT_FLAGS_IGNORE_UNBUILT"):
                         out.append(f"{where}: {k} names {m}, which cmake/models.cmake does not build")
             if "models" in flag and "except" in flag:
                 out.append(f"{where}: models and except do not go together")
+            if not isinstance(flag.get("by_hand", True), bool):
+                out.append(f"{where}: by_hand is true or false")
+            if section in ("engine", "server") and "by_hand" not in flag and risky(key, entry):
+                out.append(f"{where}: it takes a path or an address, says who may use the server or is a diagnostic: set by_hand, "
+                           "true unless the console's Salty may change it")
             if "scope" in flag and flag["scope"] not in SCOPES:
                 out.append(f"{where}: scope is one of {', '.join(sorted(SCOPES))}")
             if "action" in flag and flag["action"] not in ACTIONS:

@@ -47,8 +47,9 @@ class Http(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = Clocked(tok, "Thought.</think>\n\nHello.", max_context=16384)
-        self.engine.info = {"version": "1.2.3", "kv": "fp8", "expert_slots": 100}
+        self.engine.info = {"kv": "fp8", "expert_slots": 100}
         self.svc = Service(self.engine, tok, ChatTemplate.from_file(TEMPLATE))
+        self.svc.build = {"version": "1.2.3", "commit": "4503d9a78a"}     # the binary's --version, read once at start
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -77,11 +78,12 @@ class Http(unittest.TestCase):
         code, m = self.call("/metrics")
         self.assertEqual(code, 200)
         self.assertEqual(set(m), {"engine", "live", "requests", "best", "totals", "conversation", "experts_map", "hardware", "hardware_static",
-                                 "history", "gaps", "models", "swap", "started"})
+                                 "history", "gaps", "models", "swap", "started", "build"})
+        self.assertEqual(m["build"], {"version": "1.2.3", "commit": "4503d9a78a"})
         self.assertEqual(m["started"], int(self.svc.started_at))
         self.assertEqual(m["best"], {})
         self.assertEqual((m["engine"]["model"], m["engine"]["max_context"]), (self.svc.model, 16384))
-        self.assertEqual((m["engine"]["version"], m["engine"]["kv"], m["engine"]["expert_slots"]), ("1.2.3", "fp8", 100))
+        self.assertEqual((m["engine"]["kv"], m["engine"]["expert_slots"]), ("fp8", 100))
         self.assertEqual(set(m["live"]), {"state", "load", "queued", "slots", "queue", "prompt_tokens", "generated", "elapsed_s",
                                           "tok_s", "phase", "prefill_tok_s_mean", "kv", "preempted"})
         self.assertEqual(m["live"]["queue"], [])
@@ -225,6 +227,14 @@ class Http(unittest.TestCase):
         body = pages["/"]
         for part in (b"web/app.js", b"web/monitor.js", b"web/shell.js", b'id="view-console"', b'id="view-requests"'):
             self.assertIn(part, body)
+
+    def test_monitor_keeps_timings_with_the_request_that_ran(self):
+        body = {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
+        self.assertEqual(self.call("/v1/messages", body)[0], 200)
+        self.assertEqual(self.call("/v1/chat/completions", {**body, "messages": []})[0], 400)
+        timed, rejected = list(self.svc.monitor.records)
+        self.assertEqual(self.call("/api/monitor?id=" + timed["id"])[1]["timings"]["predicted_per_second"], 50)
+        self.assertEqual(self.call("/api/monitor?id=" + rejected["id"])[1]["timings"], {})
 
     def test_api_monitor_shell_and_empty_trace(self):
         with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:

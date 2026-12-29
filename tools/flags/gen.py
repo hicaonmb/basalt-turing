@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 from pathlib import Path
 
@@ -25,14 +26,15 @@ def table_stamp(path: Path = PATH) -> str:
 def outputs(table: dict, root: Path) -> dict[str, str]:
     """{path under the repository: its text} for every file written from the table."""
     models = built_in_models(root)
-    return {
+    out = {
         "include/basalt/model/flag_table.inc": cpp_out.flag_rows(table, models, table_stamp()),
         "include/basalt/model/flag_defaults.hpp": cpp_out.flag_defaults(table),
         "src/program/cli/flag_help.inc": cpp_out.engine_help(table),
         "src/program/bench_help.inc": cpp_out.bench_help(table),
-        **schema_out.outputs(table),
-        **docs_out.outputs(table, root),
     }
+    if os.environ.get("BASALT_FLAGS_CPP_ONLY"):
+        return out
+    return {**out, **schema_out.outputs(table), **docs_out.outputs(table, root)}
 
 
 def stale(table: dict, root: Path) -> list[str]:

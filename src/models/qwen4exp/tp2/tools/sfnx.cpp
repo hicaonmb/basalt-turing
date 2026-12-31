@@ -1333,7 +1333,9 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
         }
     };
     std::string err;
-    if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, q4_head ? fnx::T_Q4_0 : fnx::T_Q8_0, embed,
+    // the head splits over the second card only where peer access is enabled (FNX_PEER=0 keeps it whole on card 0)
+    const int peer_dev = (m.cards.size() > 1 && fnx::env_int("FNX_PEER", 1) != 0) ? m.cards[1].dev : m.cards[0].dev;
+    if (!br.load(a.draft_model, m.cards[0].dev, peer_dev, a.batch, vocab, rows.data(), rb, q4_head ? fnx::T_Q4_0 : fnx::T_Q8_0, embed,
                  te->data, te->row_bytes(), m.vocab, err))
         throw std::runtime_error(err);
     std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);

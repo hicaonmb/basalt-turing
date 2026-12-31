@@ -931,12 +931,70 @@ inline void df2_topk(const float* logits, int n, const int32_t* idx_map, int row
     topk_merge_kernel<<<rows, 256, 0, (cudaStream_t) st>>>(cval, cidx, idx_map, val, tok);
     check("topk_merge");
 }
+// Merge the top-k lists of the two draft-head halves: both are sorted by (value descending, token ascending).
+__global__ void topk_merge_two_kernel(const float* __restrict__ v0, const int32_t* __restrict__ t0,
+                                      const float* __restrict__ v1, const int32_t* __restrict__ t1,
+                                      float* __restrict__ outv, int32_t* __restrict__ outt, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows || threadIdx.x != 0) return;
+    int i = 0, j = 0;
+    for (int k = 0; k < kDf2TopK; ++k) {
+        bool use0;
+        if (i >= kDf2TopK) use0 = false;
+        else if (j >= kDf2TopK) use0 = true;
+        else {
+            const float a = v0[(size_t) row * kDf2TopK + i], b = v1[(size_t) row * kDf2TopK + j];
+            const int32_t ta = t0[(size_t) row * kDf2TopK + i], tb = t1[(size_t) row * kDf2TopK + j];
+            use0 = a > b || (a == b && ta < tb);
+        }
+        const int idx = use0 ? i++ : j++;
+        if (use0) {
+            outv[(size_t) row * kDf2TopK + k] = v0[(size_t) row * kDf2TopK + idx];
+            outt[(size_t) row * kDf2TopK + k] = t0[(size_t) row * kDf2TopK + idx];
+        } else {
+            outv[(size_t) row * kDf2TopK + k] = v1[(size_t) row * kDf2TopK + idx];
+            outt[(size_t) row * kDf2TopK + k] = t1[(size_t) row * kDf2TopK + idx];
+        }
+    }
+}
+inline void df2_merge_topk(const float* v0, const int32_t* t0, const float* v1, const int32_t* t1, float* outv, int32_t* outt,
+                           int rows, void* st) {
+    topk_merge_two_kernel<<<rows, 32, 0, (cudaStream_t) st>>>(v0, t0, v1, t1, outv, outt, rows);
+    check("merge_two");
+}
+
 inline void df2_select(const float* hp, const float* unary, const int32_t* tok, const void* pred_cb, const void* succ_cb,
                        int rank, int rows, const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* st, int cb_type) {
     if (cb_type == 1) select_kernel<1><<<1, 256, 0, (cudaStream_t) st>>>(hp, unary, tok, static_cast<const uint8_t*>(pred_cb), static_cast<const uint8_t*>(succ_cb), rank, rows, anchor_tok, out_tok, out_prob);
     else if (cb_type == 2) select_kernel<2><<<1, 256, 0, (cudaStream_t) st>>>(hp, unary, tok, static_cast<const uint8_t*>(pred_cb), static_cast<const uint8_t*>(succ_cb), rank, rows, anchor_tok, out_tok, out_prob);
     else select_kernel<0><<<1, 256, 0, (cudaStream_t) st>>>(hp, unary, tok, static_cast<const uint8_t*>(pred_cb), static_cast<const uint8_t*>(succ_cb), rank, rows, anchor_tok, out_tok, out_prob);
     check("select");
+}
+
+// Cross-card handshake for the split draft head: a round's sequence number (host mapped) is compared against a flag
+// in one card's memory by kernels on both cards, so the head halves and the topk need no host-side waits.
+__global__ void signal_flag_kernel(unsigned* flag, const int* seq) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *reinterpret_cast<volatile unsigned*>(flag) = (unsigned) *reinterpret_cast<const volatile int*>(seq);
+        __threadfence_system();
+    }
+}
+__global__ void wait_flag_kernel(const volatile unsigned* __restrict__ flag, const int* seq) {
+    if (threadIdx.x == 0) {
+        const unsigned want = (unsigned) *reinterpret_cast<const volatile int*>(seq);
+        while (*flag != want) __nanosleep(64);
+        __threadfence_system();
+    }
+    __syncthreads();
+}
+inline void df2_signal_flag(unsigned* flag, const int* seq, void* st) {
+    signal_flag_kernel<<<1, 1, 0, (cudaStream_t) st>>>(flag, seq);
+    check("signal_flag");
+}
+inline void df2_wait_flag(const volatile unsigned* flag, const int* seq, void* st) {
+    wait_flag_kernel<<<1, 32, 0, (cudaStream_t) st>>>(flag, seq);
+    check("wait_flag");
 }
 
 }  // namespace fnx::df2k

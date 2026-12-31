@@ -1,8 +1,9 @@
 // The DFlash2 drafter for the all-cards split engine. strata::core::Dflash2Drafter (src/core/dflash2.cpp) is compiled in the strata world
 // (src/split/CMakeLists.txt, library strata_split_df2) and this header is all the fnx world sees of it: raw pointers, plain C++, no strata header.
 //
-// One drafter per lane, all on ONE card (the pack and the draft head live there once; a lane owns a K/V ring of about 100 MiB). The taps it
-// reads (the mean of the 4 hyper-connection streams after layers 5, 15, 25, 35, 45) are made by tap() inside the engine's window graphs.
+// One drafter per lane, all on ONE card (the pack lives there once; the draft head's rows may split over a second card, whose half is
+// run beside the first; a lane owns a K/V ring of about 100 MiB). The taps it reads (the mean of the 4 hyper-connection streams after
+// layers 5, 15, 25, 35, 45) are made by tap() inside the engine's window graphs.
 #pragma once
 
 #include <cstdint>
@@ -27,10 +28,11 @@ public:
     Bridge(const Bridge&) = delete;
     Bridge& operator=(const Bridge&) = delete;
 
-    // pack: tools/dflash2_pack.py's file (Q8_0 or Q4_0 matrices); device: the card; lanes: drafters (one per engine lane);
+    // pack: tools/dflash2_pack.py's file (Q8_0 or Q4_0 matrices); device: the card; peer_device: the card holding the other half of
+    // the draft head (device itself: the whole head stays on device); lanes: drafters (one per engine lane);
     // vocab: the draft vocabulary's token ids, head_rows: those tokens' rows of output.weight (Q8_0 blocks, vocab.size() * row_bytes, host);
     // embed(tok, out): the token's embedding row (N floats), host side. Everything is allocated here, before the engine sizes its K/V pool
-    bool load(const std::string& pack, int device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
+    bool load(const std::string& pack, int device, int peer_device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
               int head_type, std::function<void(int, float*)> embed, const void* tok_embd_q8, size_t tok_embd_row_bytes,
               int tok_vocab, std::string& err);
     int device() const;

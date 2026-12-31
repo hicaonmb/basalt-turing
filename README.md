@@ -216,8 +216,11 @@ with NVLink/CUDA P2P), ported from Strata's sFNX split engine. It is a separate 
   select histogram and pick kernels are fused with per-row arrival counters (4 -> 2 launches); q/k/v run in one
   segmented `q8s` launch from 4096 rows (5120 here, `R=2` at 2048–8191 rows); DFlash2's round is split into
   `df2_launch()`/`df2_finish()` so `commit()`, the incremental `LookupIndex` 3-gram build and emit callbacks overlap
-  its GPU time, early context survives partial commits, and `gemm4_rows` uses 32-thread `R=2`/`R=4` blocks. MoE
-  kernels total `250.5 -> 217.9 ms`; 10K cached 256-token decode runs `8.77–8.81 ms/round` (`213–215 tok/s`).
+  its GPU time, early context survives partial commits, `gemm4_rows` uses 32-thread `R=2`/`R=4` blocks, and the
+  draft head's rows split over the two cards (each card computes its half's logits and top-16, the peer's half reads
+  its own copy of the activations and is ordered by mapped flag kernels rather than host waits; `FNX_PEER=0` keeps
+  the whole head on card 0). MoE kernels total `250.5 -> 217.9 ms`; 10K cached 256-token decode runs `8.71–8.75
+  ms/round` (`215–216 tok/s`).
 - **Block-256 routed down experts:** the TP2 MoE paths now run column-sliced down experts (`ffn_down_exps.weight`)
   in 256-value block types (`Q4_K`, `Q5_K`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`) as well as the block-32 types
   (`Q4_0`, `Q5_1`, `Q8_0`, `IQ4_NL`), so a K/IQ quant set keeps its own down experts instead of being requantized to

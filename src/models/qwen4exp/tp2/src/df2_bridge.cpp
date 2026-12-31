@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -51,6 +52,24 @@ struct Drafter {
     bool head_is_q4 = false;
     const int32_t* dvocab = nullptr;
     int64_t n_dvocab = 0;
+    // the second card's half of the draft head (n_dvocab rows split n_lo + n_hi); n_hi == 0: one card
+    int peer_device = -1;
+    Q4S head_q4_hi{};
+    Q8S head_q8_hi{};
+    int64_t n_lo = 0, n_hi = 0;
+    cudaStream_t cs_hi = nullptr;
+    uint8_t* xq_head_hi = nullptr;   // the peer's copy of xq_head (its head half reads it locally)
+    float* logits_hi = nullptr;      // the peer's half of the logits [max_drafts][n_hi]
+    float* topval_hi = nullptr;      // its top-k values / tokens
+    int32_t* toptok_hi = nullptr;
+    uint32_t* topscratch_hi = nullptr;
+    float* topval_m = nullptr;       // the merged top-k (device 0)
+    int32_t* toptok_m = nullptr;
+    unsigned* flag_lo = nullptr;   // this card: the trunk's xq_head is ready for the other card's head half
+    unsigned* flag_hi = nullptr;   // the other card: its head half is done, the topk may read the full logits
+    cudaGraphExec_t exec_hi = nullptr;    // the other card's head half (captured on its stream)
+    cudaGraphExec_t exec_top = nullptr;   // topk, select and the host copies on this card
+    int seq = 0;
     float* mask_dev = nullptr; // [N] on device: mask token embedding (row 1..7)
     uint8_t* h_anchor_q8 = nullptr; // pinned host Q8_0 anchor row [N / 32 * 34]
     uint8_t* d_anchor_q8 = nullptr; // device Q8_0 anchor row [N / 32 * 34]
@@ -130,6 +149,7 @@ struct Drafter {
         fr(kc); fr(vc); fr(h); fr(xn); fr(dyn); fr(q); fr(qn); fr(k); fr(kn); fr(v); fr(kblk);
         fr(ao); fr(gate); fr(up); fr(mlp); fr(part); fr(fn); fr(logits); fr(topval); fr(toptok);
         fr(topscratch); fr(hsel); fr(xqp); fr(xdp); fr(xqc); fr(xdc); fr(xq_head); fr(d_meta);
+        fr(topval_m); fr(toptok_m);
         fr(d_out_tok); fr(d_out_prob); fr(d_anchor_q8);
         if (m_meta) cudaFreeHost(m_meta);
         if (h_out_tok) cudaFreeHost(h_out_tok);
@@ -142,6 +162,20 @@ struct Drafter {
         if (ev_hs1) cudaEventDestroy(ev_hs1);
         if (cs) cudaStreamDestroy(cs);
         if (cs2) cudaStreamDestroy(cs2);
+        if (exec_top) cudaGraphExecDestroy(exec_top);
+        if (flag_lo) cudaFree(flag_lo);
+        if (peer_device >= 0 && peer_device != device) {
+            cudaSetDevice(peer_device);
+            if (exec_hi) cudaGraphExecDestroy(exec_hi);
+            if (cs_hi) cudaStreamDestroy(cs_hi);
+            if (flag_hi) cudaFree(flag_hi);
+            if (xq_head_hi) cudaFree(xq_head_hi);
+            if (logits_hi) cudaFree(logits_hi);
+            if (topval_hi) cudaFree(topval_hi);
+            if (toptok_hi) cudaFree(toptok_hi);
+            if (topscratch_hi) cudaFree(topscratch_hi);
+            cudaSetDevice(device);
+        }
     }
 
     const TensorEntry& find(const std::string& name) const {
@@ -201,6 +235,7 @@ struct Drafter {
             !dev(&logits, (size_t) kDrafts * std::max<int64_t>(n_dvocab, 1)) ||
             !dev(&topval, (size_t) kDrafts * kDf2TopK) || !dev(&toptok, (size_t) kDrafts * kDf2TopK) ||
             !dev(&topscratch, (size_t) kDrafts * kDf2TopBlocks * kDf2TopK * 2) ||
+            !dev(&topval_m, (size_t) kDrafts * kDf2TopK) || !dev(&toptok_m, (size_t) kDrafts * kDf2TopK) ||
             !dev(&hsel, (size_t) kDrafts * rank) ||
             !dev(&xqp, (size_t) kRows * max_q) || !dev(&xdp, (size_t) kRows * (max_q / 32)) ||
             !dev(&xqc, (size_t) kRows * tap_w) || !dev(&xdc, (size_t) kRows * (tap_w / 32)) ||
@@ -216,6 +251,27 @@ struct Drafter {
             cudaHostAlloc((void**) &h_anchor_q8, (size_t) (N / 32) * 34, cudaHostAllocDefault) != cudaSuccess) {
             err = "dflash2: host alloc failed";
             return false;
+        }
+        if (peer_device >= 0 && peer_device != device && n_hi > 0) {
+            if (cudaMalloc((void**) &flag_lo, 4) != cudaSuccess || cudaMemset(flag_lo, 0, 4) != cudaSuccess) {
+                err = "dflash2: head flag alloc failed";
+                return false;
+            }
+            if (cudaSetDevice(peer_device) != cudaSuccess ||
+                cudaStreamCreateWithFlags(&cs_hi, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaMalloc((void**) &flag_hi, 4) != cudaSuccess || cudaMemset(flag_hi, 0, 4) != cudaSuccess ||
+                cudaMalloc((void**) &xq_head_hi, (size_t) kDrafts * q8_1_bytes(N)) != cudaSuccess ||
+                cudaMalloc((void**) &logits_hi, (size_t) kDrafts * n_hi * 4) != cudaSuccess ||
+                cudaMalloc((void**) &topval_hi, (size_t) kDrafts * kDf2TopK * 4) != cudaSuccess ||
+                cudaMalloc((void**) &toptok_hi, (size_t) kDrafts * kDf2TopK * 4) != cudaSuccess ||
+                cudaMalloc((void**) &topscratch_hi, (size_t) kDrafts * kDf2TopBlocks * kDf2TopK * 8) != cudaSuccess) {
+                err = "dflash2: peer head stream/flag/act failed";
+                cudaSetDevice(device);
+                return false;
+            }
+            if (cudaSetDevice(device) != cudaSuccess) { err = "dflash2: cudaSetDevice failed"; return false; }
+            vram += 8 + (size_t) kDrafts * q8_1_bytes(N) + (size_t) kDrafts * n_hi * 4 +
+                    (size_t) kDrafts * kDf2TopK * 8 + (size_t) kDrafts * kDf2TopBlocks * kDf2TopK * 8;
         }
         cudaMemset(tag, 0, (size_t) kRing * 8);
         cudaMemcpy(d_epoch, &epoch, 4, cudaMemcpyHostToDevice);
@@ -327,6 +383,9 @@ struct Drafter {
         tmap = parent.tmap; sel_cb_type = parent.sel_cb_type;
         head_q4 = parent.head_q4; head_q8 = parent.head_q8; head_is_q4 = parent.head_is_q4;
         dvocab = parent.dvocab; n_dvocab = parent.n_dvocab;
+        peer_device = parent.peer_device;
+        head_q4_hi = parent.head_q4_hi; head_q8_hi = parent.head_q8_hi;
+        n_lo = parent.n_lo; n_hi = parent.n_hi;
         mask_dev = parent.mask_dev;
         tok_embd_q8 = parent.tok_embd_q8;
         tok_embd_rb = parent.tok_embd_rb;
@@ -477,7 +536,7 @@ struct Drafter {
                                (l + 1 < L) ? xn : fn, B, N, group, eps, xqp, xdp, cs);
         }
 
-        // Selector hidden projection on cs2 while head logits + topk run on cs!
+        // Selector hidden projection on cs2 while the two head halves run
         df2_quant_rows(fn + N, N, max_drafts, xqp, xdp, cs);
         cudaEventRecord(ev_hs0, cs);
         cudaStreamWaitEvent(cs2, ev_hs0, 0);
@@ -487,18 +546,20 @@ struct Drafter {
         }
         cudaEventRecord(ev_hs1, cs2);
 
-        // Draft head logits via basalt-tp2's native k_q4s / k_q8s on cs!
+        // this card's head rows [0, n_lo) (the other card's half runs in its own graph, see capture_tail)
         quantize_q8_1(fn + N, xq_head, N, max_drafts, cs);
-        if (head_is_q4) q4s_gemv(head_q4, (int) n_dvocab, N, xq_head, logits, (int) n_dvocab, max_drafts, cs);
-        else q8s_gemv(head_q8, (int) n_dvocab, N, xq_head, logits, (int) n_dvocab, max_drafts, cs);
-        df2_topk(logits, (int) n_dvocab, dvocab, max_drafts, topscratch, topval, toptok, cs);
-
+        if (n_hi > 0) df2_signal_flag(flag_lo, m_meta + 18, cs);
+        if (head_is_q4) q4s_gemv(head_q4, (int) n_lo, N, xq_head, logits, (int) n_lo, max_drafts, cs);
+        else q8s_gemv(head_q8, (int) n_lo, N, xq_head, logits, (int) n_lo, max_drafts, cs);
+        df2_topk(logits, (int) n_lo, dvocab, max_drafts, topscratch, topval, toptok, cs);
         cudaStreamWaitEvent(cs, ev_hs1, 0);
-        df2_select(hsel, topval, toptok, ptr("candidate_selector.predecessor_codebook"),
-                   ptr("candidate_selector.successor_codebook"), rank, max_drafts,
-                   anchor_tok, d_out_tok, d_out_prob, cs, sel_cb_type);
-        cudaMemcpyAsync(h_out_tok, d_out_tok, (size_t) max_drafts * 4, cudaMemcpyDeviceToHost, cs);
-        cudaMemcpyAsync(h_out_prob, d_out_prob, (size_t) max_drafts * 4, cudaMemcpyDeviceToHost, cs);
+        if (n_hi == 0) {
+            df2_select(hsel, topval, toptok, ptr("candidate_selector.predecessor_codebook"),
+                       ptr("candidate_selector.successor_codebook"), rank, max_drafts,
+                       d_meta + 17, d_out_tok, d_out_prob, cs, sel_cb_type);
+            cudaMemcpyAsync(h_out_tok, d_out_tok, (size_t) max_drafts * 4, cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(h_out_prob, d_out_prob, (size_t) max_drafts * 4, cudaMemcpyDeviceToHost, cs);
+        }
 
         cudaGraph_t graph = nullptr;
         const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
@@ -510,6 +571,109 @@ struct Drafter {
         cudaGraphDestroy(graph);
         cudaGraphUpload(exec[n], cs);
         cudaStreamSynchronize(cs);
+        return n_hi > 0 ? capture_tail(err) : true;
+    }
+
+    // the engine enables peer access during its own setup; the drafter only needs it for the head half it runs on
+    // the other card, so ask for it here (after that setup) and accept an enable that is already in place.
+    bool ensure_peer_access(std::string& err) {
+        if (n_hi <= 0) return true;
+        cudaError_t pe = cudaDeviceEnablePeerAccess(peer_device, 0);
+        if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+            err = std::string("dflash2: peer access to card ") + std::to_string(peer_device) + ": " + cudaGetErrorString(pe);
+            return false;
+        }
+        if (pe != cudaSuccess) (void) cudaGetLastError();   // "already enabled" is the expected state; clear it
+        if (cudaSetDevice(peer_device) != cudaSuccess) { err = "dflash2: cudaSetDevice failed"; return false; }
+        pe = cudaDeviceEnablePeerAccess(device, 0);
+        if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+            cudaSetDevice(device);
+            err = std::string("dflash2: peer access to card ") + std::to_string(device) + ": " + cudaGetErrorString(pe);
+            return false;
+        }
+        if (pe != cudaSuccess) (void) cudaGetLastError();
+        if (cudaSetDevice(device) != cudaSuccess) { err = "dflash2: cudaSetDevice failed"; return false; }
+        return true;
+    }
+
+    // Only with the head split over two cards: the merge/select/copies on this card and the other card's head
+    // half. They are graphs of their own so each card runs its own; the flag kernels order them (no host waits).
+    bool capture_tail(std::string& err) {
+        if (!ensure_peer_access(err)) return false;
+        if (!exec_top) {
+            cudaSetDevice(device);
+            if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                err = "dflash2: top begin capture failed";
+                return false;
+            }
+            df2_wait_flag(flag_hi, m_meta + 18, cs);
+            df2_merge_topk(topval, toptok, topval_hi, toptok_hi, topval_m, toptok_m, max_drafts, cs);
+            df2_select(hsel, topval_m, toptok_m, ptr("candidate_selector.predecessor_codebook"),
+                       ptr("candidate_selector.successor_codebook"), rank, max_drafts,
+                       d_meta + 17, d_out_tok, d_out_prob, cs, sel_cb_type);
+            cudaMemcpyAsync(h_out_tok, d_out_tok, (size_t) max_drafts * 4, cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(h_out_prob, d_out_prob, (size_t) max_drafts * 4, cudaMemcpyDeviceToHost, cs);
+            cudaGraph_t graph = nullptr;
+            const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
+            if (ce != cudaSuccess || cudaGraphInstantiate(&exec_top, graph, 0) != cudaSuccess) {
+                if (graph) cudaGraphDestroy(graph);
+                err = std::string("dflash2: top capture failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            cudaGraphDestroy(graph);
+            cudaGraphUpload(exec_top, cs);
+            cudaStreamSynchronize(cs);
+        }
+        if (!exec_hi) {
+            if (cudaSetDevice(peer_device) != cudaSuccess) { err = "dflash2: cudaSetDevice failed"; return false; }
+            if (cudaStreamBeginCapture(cs_hi, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                cudaSetDevice(device);
+                err = "dflash2: peer begin capture failed";
+                return false;
+            }
+            df2_wait_flag(flag_lo, m_meta + 18, cs_hi);
+            if (cudaMemcpyAsync(xq_head_hi, xq_head, (size_t) max_drafts * q8_1_bytes(N), cudaMemcpyDeviceToDevice, cs_hi) != cudaSuccess) {
+                cudaSetDevice(device);
+                err = "dflash2: peer head activation copy failed";
+                return false;
+            }
+            if (head_is_q4) q4s_gemv(head_q4_hi, (int) n_hi, N, xq_head_hi, logits_hi, (int) n_hi, max_drafts, cs_hi);
+            else q8s_gemv(head_q8_hi, (int) n_hi, N, xq_head_hi, logits_hi, (int) n_hi, max_drafts, cs_hi);
+            df2_topk(logits_hi, (int) n_hi, dvocab + n_lo, max_drafts, topscratch_hi, topval_hi, toptok_hi, cs_hi);
+            df2_signal_flag(flag_hi, m_meta + 18, cs_hi);
+            cudaGraph_t graph = nullptr;
+            const cudaError_t ce = cudaStreamEndCapture(cs_hi, &graph);
+            if (ce != cudaSuccess || cudaGraphInstantiate(&exec_hi, graph, 0) != cudaSuccess) {
+                if (graph) cudaGraphDestroy(graph);
+                cudaSetDevice(device);
+                err = std::string("dflash2: peer capture failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            cudaGraphDestroy(graph);
+            cudaGraphUpload(exec_hi, cs_hi);
+            cudaStreamSynchronize(cs_hi);
+            if (cudaSetDevice(device) != cudaSuccess) { err = "dflash2: cudaSetDevice failed"; return false; }
+        }
+        return true;
+    }
+
+    // enqueue one round: this card's graph, the other card's head half, then topk/select/copies. The flag kernels order
+    // the three; the host only bumps the round's sequence number in mapped memory.
+    bool launch_round(cudaGraphExec_t g0, std::string& err) {
+        m_meta[18] = ++seq;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (cudaGraphLaunch(g0, cs) != cudaSuccess) { err = "dflash2: graph launch failed"; return false; }
+        if (n_hi > 0) {
+            if (cudaSetDevice(peer_device) != cudaSuccess || cudaGraphLaunch(exec_hi, cs_hi) != cudaSuccess) {
+                cudaSetDevice(device);
+                err = "dflash2: peer graph launch failed";
+                return false;
+            }
+            if (cudaSetDevice(device) != cudaSuccess) { err = "dflash2: cudaSetDevice failed"; return false; }
+            if (cudaGraphLaunch(exec_top, cs) != cudaSuccess) { err = "dflash2: top graph launch failed"; return false; }
+        }
+        ms_gpu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return true;
     }
 
@@ -552,10 +716,8 @@ struct Drafter {
             m_meta[16] = (int32_t) anchor_pos;
             m_meta[17] = (int32_t) anchor;
             if (!exec[0] && !capture(0, err)) return false;
-            const auto t0 = std::chrono::steady_clock::now();
-            if (cudaGraphLaunch(exec[0], cs) != cudaSuccess) { err = "dflash2: graph launch failed"; return false; }
+            if (!launch_round(exec[0], err)) return false;
             ring_pos = anchor_pos;
-            ms_gpu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ++rounds;
             return true;
         }
@@ -564,10 +726,8 @@ struct Drafter {
         m_meta[16] = (int32_t) anchor_pos;
         m_meta[17] = (int32_t) anchor;
         if (!exec[n_new] && !capture(n_new, err)) return false;
-        const auto t0 = std::chrono::steady_clock::now();
-        if (cudaGraphLaunch(exec[n_new], cs) != cudaSuccess) { err = "dflash2: graph launch failed"; return false; }
+        if (!launch_round(exec[n_new], err)) return false;
         ring_pos = anchor_pos;
-        ms_gpu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         ++rounds;
         return true;
     }
@@ -605,9 +765,15 @@ struct Bridge::Impl {
     int tok_vocab = 0;
     Q4S head_q4{};
     Q8S head_q8{};
+    Q4S head_q4_hi{};
+    Q8S head_q8_hi{};
     bool head_is_q4 = false;
     uint8_t* head_q_buf = nullptr;
     uint16_t* head_d_buf = nullptr;
+    uint8_t* head_q_buf_hi = nullptr;
+    uint16_t* head_d_buf_hi = nullptr;
+    int peer_device = -1;
+    int64_t n_lo = 0, n_hi = 0;
     int32_t* dvocab = nullptr;
     uint64_t extra = 0;
     std::vector<int> taps;
@@ -624,13 +790,20 @@ Bridge::~Bridge() {
     if (p_->head_q_buf) cudaFree(p_->head_q_buf);
     if (p_->head_d_buf) cudaFree(p_->head_d_buf);
     if (p_->dvocab) cudaFree(p_->dvocab);
+    if (p_->head_q_buf_hi || p_->head_d_buf_hi) {
+        if (p_->peer_device >= 0) cudaSetDevice(p_->peer_device);
+        if (p_->head_q_buf_hi) cudaFree(p_->head_q_buf_hi);
+        if (p_->head_d_buf_hi) cudaFree(p_->head_d_buf_hi);
+        if (p_->device >= 0) cudaSetDevice(p_->device);
+    }
 }
 
-bool Bridge::load(const std::string& pack, int device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
+bool Bridge::load(const std::string& pack, int device, int peer_device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
                   int head_type, std::function<void(int, float*)> embed, const void* tok_embd_q8, size_t tok_embd_row_bytes,
                   int tok_vocab, std::string& err) {
     Impl& I = *p_;
     I.device = device;
+    I.peer_device = peer_device;
     I.embed = std::move(embed);
     I.tok_embd_q8 = static_cast<const uint8_t*>(tok_embd_q8);
     I.tok_embd_rb = tok_embd_row_bytes;
@@ -643,6 +816,11 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     I.taps = parent->taps;
 
     const int n_dvocab = (int) vocab.size();
+    const bool split = peer_device >= 0 && peer_device != device && n_dvocab > 1;
+    const int64_t n_lo = split ? n_dvocab / 2 : n_dvocab;
+    const int64_t n_hi = n_dvocab - n_lo;
+    I.n_lo = n_lo;
+    I.n_hi = n_hi;
     if (cudaMalloc((void**) &I.dvocab, (size_t) n_dvocab * 4) != cudaSuccess ||
         cudaMemcpy(I.dvocab, vocab.data(), (size_t) n_dvocab * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "dflash2: draft vocab upload failed";
@@ -653,52 +831,92 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     if (head_type == T_Q4_0) {
         // head_rows is packed Q4_0 blocks [n_dvocab][nb * 18] -> split into Q4S (uint4 q + uint16 d)
         const int nb = I.N / 32;
-        const size_t q_bytes = (size_t) n_dvocab * nb * 16;
-        const size_t d_bytes = (size_t) n_dvocab * nb * 2;
-        std::vector<uint8_t> hq(q_bytes);
-        std::vector<uint16_t> hd(n_dvocab * (size_t) nb);
-        const uint8_t* src = static_cast<const uint8_t*>(head_rows);
-        for (int r = 0; r < n_dvocab; ++r) {
-            const uint8_t* row = src + (size_t) r * row_bytes;
-            for (int b = 0; b < nb; ++b) {
-                std::memcpy(&hd[(size_t) r * nb + b], row + b * 18, 2);
-                std::memcpy(&hq[((size_t) r * nb + b) * 16], row + b * 18 + 2, 16);
+        auto build = [&](int64_t r0, int64_t nr, std::vector<uint8_t>& hq, std::vector<uint16_t>& hd) {
+            hq.resize((size_t) nr * nb * 16);
+            hd.resize((size_t) nr * nb);
+            const uint8_t* src = static_cast<const uint8_t*>(head_rows);
+            for (int64_t r = 0; r < nr; ++r) {
+                const uint8_t* row = src + (size_t) (r0 + r) * row_bytes;
+                for (int b = 0; b < nb; ++b) {
+                    std::memcpy(&hd[(size_t) r * nb + b], row + b * 18, 2);
+                    std::memcpy(&hq[((size_t) r * nb + b) * 16], row + b * 18 + 2, 16);
+                }
             }
-        }
-        if (cudaMalloc((void**) &I.head_q_buf, q_bytes) != cudaSuccess ||
-            cudaMalloc((void**) &I.head_d_buf, d_bytes) != cudaSuccess ||
-            cudaMemcpy(I.head_q_buf, hq.data(), q_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(I.head_d_buf, hd.data(), d_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        };
+        std::vector<uint8_t> hq0, hq1;
+        std::vector<uint16_t> hd0, hd1;
+        build(0, n_lo, hq0, hd0);
+        if (n_hi > 0) build(n_lo, n_hi, hq1, hd1);
+        const size_t q0 = (size_t) n_lo * nb * 16, d0 = (size_t) n_lo * nb * 2;
+        if (cudaMalloc((void**) &I.head_q_buf, q0) != cudaSuccess ||
+            cudaMalloc((void**) &I.head_d_buf, d0) != cudaSuccess ||
+            cudaMemcpy(I.head_q_buf, hq0.data(), q0, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(I.head_d_buf, hd0.data(), d0, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dflash2: Q4S draft head upload failed";
             return false;
         }
         I.head_is_q4 = true;
         I.head_q4 = Q4S{reinterpret_cast<uint4*>(I.head_q_buf), I.head_d_buf};
-        I.extra += q_bytes + d_bytes;
+        I.extra += q0 + d0;
+        if (n_hi > 0) {
+            const size_t q1 = (size_t) n_hi * nb * 16, d1 = (size_t) n_hi * nb * 2;
+            if (cudaSetDevice(peer_device) != cudaSuccess ||
+                cudaMalloc((void**) &I.head_q_buf_hi, q1) != cudaSuccess ||
+                cudaMalloc((void**) &I.head_d_buf_hi, d1) != cudaSuccess ||
+                cudaMemcpy(I.head_q_buf_hi, hq1.data(), q1, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(I.head_d_buf_hi, hd1.data(), d1, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaSetDevice(device);
+                err = "dflash2: Q4S peer draft head upload failed";
+                return false;
+            }
+            if (cudaSetDevice(device) != cudaSuccess) { err = "dflash2: cudaSetDevice failed"; return false; }
+            I.head_q4_hi = Q4S{reinterpret_cast<uint4*>(I.head_q_buf_hi), I.head_d_buf_hi};
+            I.extra += q1 + d1;
+        }
     } else if (head_type == T_Q8_0) {
         const int nb = I.N / 32;
-        const size_t q_bytes = (size_t) n_dvocab * I.N;
-        const size_t d_bytes = (size_t) n_dvocab * nb * 2;
-        std::vector<int8_t> hq(q_bytes);
-        std::vector<uint16_t> hd(n_dvocab * (size_t) nb);
-        const uint8_t* src = static_cast<const uint8_t*>(head_rows);
-        for (int r = 0; r < n_dvocab; ++r) {
-            const uint8_t* row = src + (size_t) r * row_bytes;
-            for (int b = 0; b < nb; ++b) {
-                std::memcpy(&hd[(size_t) r * nb + b], row + b * 34, 2);
-                std::memcpy(&hq[(size_t) r * I.N + b * 32], row + b * 34 + 2, 32);
+        auto build = [&](int64_t r0, int64_t nr, std::vector<int8_t>& hq, std::vector<uint16_t>& hd) {
+            hq.resize((size_t) nr * I.N);
+            hd.resize((size_t) nr * nb);
+            const uint8_t* src = static_cast<const uint8_t*>(head_rows);
+            for (int64_t r = 0; r < nr; ++r) {
+                const uint8_t* row = src + (size_t) (r0 + r) * row_bytes;
+                for (int b = 0; b < nb; ++b) {
+                    std::memcpy(&hd[(size_t) r * nb + b], row + b * 34, 2);
+                    std::memcpy(&hq[(size_t) r * I.N + b * 32], row + b * 34 + 2, 32);
+                }
             }
-        }
-        if (cudaMalloc((void**) &I.head_q_buf, q_bytes) != cudaSuccess ||
-            cudaMalloc((void**) &I.head_d_buf, d_bytes) != cudaSuccess ||
-            cudaMemcpy(I.head_q_buf, hq.data(), q_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(I.head_d_buf, hd.data(), d_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        };
+        std::vector<int8_t> hq0, hq1;
+        std::vector<uint16_t> hd0, hd1;
+        build(0, n_lo, hq0, hd0);
+        if (n_hi > 0) build(n_lo, n_hi, hq1, hd1);
+        const size_t q0 = (size_t) n_lo * I.N, d0 = (size_t) n_lo * nb * 2;
+        if (cudaMalloc((void**) &I.head_q_buf, q0) != cudaSuccess ||
+            cudaMalloc((void**) &I.head_d_buf, d0) != cudaSuccess ||
+            cudaMemcpy(I.head_q_buf, hq0.data(), q0, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(I.head_d_buf, hd0.data(), d0, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dflash2: Q8S draft head upload failed";
             return false;
         }
         I.head_is_q4 = false;
         I.head_q8 = Q8S{reinterpret_cast<int8_t*>(I.head_q_buf), I.head_d_buf};
-        I.extra += q_bytes + d_bytes;
+        I.extra += q0 + d0;
+        if (n_hi > 0) {
+            const size_t q1 = (size_t) n_hi * I.N, d1 = (size_t) n_hi * nb * 2;
+            if (cudaSetDevice(peer_device) != cudaSuccess ||
+                cudaMalloc((void**) &I.head_q_buf_hi, q1) != cudaSuccess ||
+                cudaMalloc((void**) &I.head_d_buf_hi, d1) != cudaSuccess ||
+                cudaMemcpy(I.head_q_buf_hi, hq1.data(), q1, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(I.head_d_buf_hi, hd1.data(), d1, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaSetDevice(device);
+                err = "dflash2: Q8S peer draft head upload failed";
+                return false;
+            }
+            if (cudaSetDevice(device) != cudaSuccess) { err = "dflash2: cudaSetDevice failed"; return false; }
+            I.head_q8_hi = Q8S{reinterpret_cast<int8_t*>(I.head_q_buf_hi), I.head_d_buf_hi};
+            I.extra += q1 + d1;
+        }
     } else {
         err = "dflash2: unsupported draft head type";
         return false;
@@ -706,7 +924,12 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
 
     parent->head_q4 = I.head_q4;
     parent->head_q8 = I.head_q8;
+    parent->head_q4_hi = I.head_q4_hi;
+    parent->head_q8_hi = I.head_q8_hi;
     parent->head_is_q4 = I.head_is_q4;
+    parent->peer_device = peer_device;
+    parent->n_lo = n_lo;
+    parent->n_hi = n_hi;
     parent->dvocab = I.dvocab;
     parent->n_dvocab = n_dvocab;
     parent->tok_embd_q8 = I.tok_embd_q8;
@@ -732,8 +955,9 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         I.d.push_back(std::move(dr));
     }
 
-    std::fprintf(stderr, "fnx: dflash2 loaded (%s pack, %s head %d tokens, taps %s, %.1f MiB VRAM on card %d)\n",
+    std::fprintf(stderr, "fnx: dflash2 loaded (%s pack, %s head %d tokens%s, taps %s, %.1f MiB VRAM on card %d)\n",
                  I.d[0]->find("fc.weight").dtype.c_str(), I.head_is_q4 ? "q4_0" : "q8_0", n_dvocab,
+                 n_hi > 0 ? " (split over two cards)" : "",
                  [&]() {
                      std::string s;
                      for (size_t i = 0; i < I.taps.size(); ++i) s += (i ? "," : "") + std::to_string(I.taps[i]);

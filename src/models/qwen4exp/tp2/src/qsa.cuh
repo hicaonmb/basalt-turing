@@ -968,22 +968,71 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
                 p_out += __popc(m_peer);
             }
         };
-        emit_scalar(w_j0, w_j_v0);
-        int jv = w_j_v0;
-        for (; jv + 256 <= w_j_v1; jv += 256) {
+        auto emit_vec = [&](int jv) {
             const uint4 u = __ldg(reinterpret_cast<const uint4*>(key + jv + lane * 8));
             const unsigned v[8] = {
                 u.x & 0xffffu, u.x >> 16, u.y & 0xffffu, u.y >> 16,
                 u.z & 0xffffu, u.z >> 16, u.w & 0xffffu, u.w >> 16
             };
-            bool any = false;
+            unsigned kk[8];
+            int n_eq = 0;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const unsigned k = v[e] & mask;
-                if (k > thr || (need_eq && k == thr)) any = true;
+                kk[e] = v[e] & mask;
+                n_eq += (kk[e] == thr);
             }
-            if (__any_sync(0xffffffffu, any)) emit_scalar(jv, jv + 256);
-        }
+            int eq_scan = n_eq;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int t = __shfl_up_sync(0xffffffffu, eq_scan, o);
+                if (lane >= o) eq_scan += t;
+            }
+            const int n_eq_total = __shfl_sync(0xffffffffu, eq_scan, 31);
+            int local_eq = eq_acc + (eq_scan - n_eq);
+            bool take[8];
+            int own_n = 0, peer_n = 0;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const unsigned k = kk[e];
+                const bool is_eq = (k == thr);
+                take[e] = (k > thr) || (need_eq && is_eq && local_eq < (int) want);
+                if (is_eq) ++local_eq;
+                if (take[e]) {
+                    const int j = jv + lane * 8 + e;
+                    if (kv_card(j) == card) ++own_n;
+                    else if (prow) ++peer_n;
+                }
+            }
+            int own_scan = own_n, peer_scan = peer_n;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int ao = __shfl_up_sync(0xffffffffu, own_scan, o);
+                const int ap = __shfl_up_sync(0xffffffffu, peer_scan, o);
+                if (lane >= o) { own_scan += ao; peer_scan += ap; }
+            }
+            const int own_total = __shfl_sync(0xffffffffu, own_scan, 31);
+            const int peer_total = __shfl_sync(0xffffffffu, peer_scan, 31);
+            int own_pos = out + (own_scan - own_n);
+            int peer_pos = p_out + (peer_scan - peer_n);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if (!take[e]) continue;
+                const int j = jv + lane * 8 + e;
+                if (kv_card(j) == card) {
+                    for (int m = 0; m < QSA_POOL; ++m) row[own_pos * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                    ++own_pos;
+                } else if (prow) {
+                    for (int m = 0; m < QSA_POOL; ++m) prow[peer_pos * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                    ++peer_pos;
+                }
+            }
+            eq_acc += n_eq_total;
+            out += own_total;
+            p_out += peer_total;
+        };
+        emit_scalar(w_j0, w_j_v0);
+        int jv = w_j_v0;
+        for (; jv + 256 <= w_j_v1; jv += 256) emit_vec(jv);
         emit_scalar(jv, w_j1);
     }
     if (warp == n_warps - 1 && lane == 0) {   // the last warp's `out` is the card's total selected-block count

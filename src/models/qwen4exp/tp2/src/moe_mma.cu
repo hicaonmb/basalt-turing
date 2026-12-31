@@ -43,7 +43,10 @@ void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_c
         return;
     }
     if constexpr (TYPE == T_IQ4_XS || TYPE == T_IQ4_NL || TYPE == T_Q4_K || TYPE == T_Q4_0) {
-        if (w.ncols % 256 == 0 && (w.row_a & 15) == 0 && (w.sa & 15) == 0 && (((uintptr_t) w.wa & 15) == 0 || w.ep != nullptr)) {
+        // IQ4_XS rows are 136 bytes per 256 values: 8-byte aligned, not 16. The 128-row kernel
+        // reads those weights with uint2 loads only, so 8-byte row alignment is enough.
+        const bool row_ok = (w.row_a & 15) == 0 || (TYPE == T_IQ4_XS && (w.row_a & 7) == 0);
+        if (w.ncols % 256 == 0 && row_ok && (w.sa & 15) == 0 && (((uintptr_t) w.wa & 15) == 0 || w.ep != nullptr)) {
             k_moe_mma_128<TYPE><<<dim3((w.nrows + 127) / 128, njobs_cap), 256, 0, s>>>(w, jobs, njobs, x, w.ncols, out);
             return;
         }

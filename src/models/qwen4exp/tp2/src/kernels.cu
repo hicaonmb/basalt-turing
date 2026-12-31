@@ -1411,7 +1411,16 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, uint16
                 int card, void* st, int* peer_cells, int* peer_ncells) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* pl = reinterpret_cast<const __half*>(pooled);
-    k_idx_score_tc<<<dim3(((max_pools + QSC_KEYS - 1) / QSC_KEYS + QSC_PPC - 1) / QSC_PPC, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
+    static bool score_attr[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64 && !score_attr[dev]) {
+        const cudaError_t e = cudaFuncSetAttribute(k_idx_score_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) QSC_SMEM);
+        if (e != cudaSuccess)
+            throw std::runtime_error(std::string("qsa_select score: ") + cudaGetErrorString(e));
+        score_attr[dev] = true;
+    }
+    k_idx_score_tc<<<dim3(((max_pools + QSC_KEYS - 1) / QSC_KEYS + QSC_PPC - 1) / QSC_PPC, (T + QSC_ROWS - 1) / QSC_ROWS), 512, QSC_SMEM, s>>>(q, pl, g, scores, max_pools,
                                                                                                          pos0, T);
     k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{}, peer_cells, peer_ncells);
     ck_launch("qsa_select");

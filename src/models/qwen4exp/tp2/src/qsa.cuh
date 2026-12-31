@@ -156,7 +156,8 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ q, 
     scores[(size_t) t * max_pools + j] = (uint16_t) (__float_as_uint(s) >> 16);
 }
 
-constexpr int QSC_ROWS = 32, QSC_KEYS = 48, QSC_PPC = 16, QSC_LD = 128 + 8, QSC_SLD = 16 + 4;
+constexpr int QSC_ROWS = 32, QSC_KEYS = 48, QSC_PPC = 64, QSC_PAGES = 2, QSC_LD = 128 + 8, QSC_SLD = 16 + 4;
+constexpr size_t QSC_SMEM = (size_t) (QSC_ROWS * QSA_HEADS + QSC_PAGES * QSC_KEYS) * QSC_LD * sizeof(__half);
 // Decode Tensor-Core scorer (T <= 8, no LaneRows): T <= 4 uses one 16x16 WMMA tile, T = 5..8 uses two 16x16 tiles.
 // Each CTA loads Q once and loops over QSC_DEC_PPC (8) pages of 48 pooled keys, cutting global pooled reads by T*x and
 // coalescing every 128-byte load. Inside a CUDA Graph, blocks past nv_max exit immediately.
@@ -622,21 +623,23 @@ __global__ void __launch_bounds__(256) k_idx_sel_emit(const uint16_t* __restrict
     }
 }
 
-// 32-row Q-resident multi-page Tensor Core scorer: each block loads 32 queries (128 head rows x 128 dims) into SMEM
-// once and loops across QSC_PPC (16) contiguous 48-block pages (768 pooled keys), cutting global Q reads and f32->f16
-// conversions by 16x. Keeps SMEM at 47,872 B (<= 48 KB) and registers at 64 with 0 spills.
-__global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
+// 32-row multi-page Tensor Core scorer: 16 warps = 8 query groups x 2 pages. Each block loads 32 queries (128 head
+// rows x 128 dims) into SMEM once, keeps the eight Q fragments in registers, and handles two contiguous 48-block
+// pages per step (one per warp group), cutting global Q reads and f32->f16 conversions by 64x.
+__global__ void __launch_bounds__(512) k_idx_score_tc(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
                                                       uint16_t* __restrict__ scores, int max_pools, const int* pos0p, int T) {
     using namespace nvcuda;
     const int t0 = blockIdx.y * QSC_ROWS, p0 = blockIdx.x * QSC_PPC, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int tl = min(T, t0 + QSC_ROWS) - 1;   // the block's last row sees the most blocks
     const int nv_max = (*pos0p + tl + 1) / QSA_POOL;
     if (nv_max <= QSA_TOP || p0 * QSC_KEYS >= nv_max) return;
-    __shared__ __align__(16) __half qh[QSC_ROWS * QSA_HEADS][QSC_LD];
-    __shared__ __align__(16) __half kh[QSC_KEYS][QSC_LD];
+    const int qg = warp & 7, pp = warp >> 3;
+    extern __shared__ __align__(16) __half smem[];
+    __half (*qh)[QSC_LD] = reinterpret_cast<__half (*)[QSC_LD]>(smem);
+    __half (*kh)[QSC_LD] = qh + QSC_ROWS * QSA_HEADS;
 
     // Load all 128 dims of 32 queries once per CTA
-    for (int e = tid; e < QSC_ROWS * QSA_HEADS * QSA_DIM / 4; e += 256) {
+    for (int e = tid; e < QSC_ROWS * QSA_HEADS * QSA_DIM / 4; e += (int) blockDim.x) {
         const int r = e / (QSA_DIM / 4), c4 = (e % (QSA_DIM / 4)) * 4;
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
         if (t0 + r / QSA_HEADS < T)
@@ -644,18 +647,28 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ 
         *reinterpret_cast<__half2*>(&qh[r][c4]) = __float22half2_rn(make_float2(v.x, v.y));
         *reinterpret_cast<__half2*>(&qh[r][c4 + 2]) = __float22half2_rn(make_float2(v.z, v.w));
     }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qfr[QSA_DIM / 16];
+#pragma unroll
+    for (int di = 0; di < QSA_DIM / 16; ++di)
+        wmma::load_matrix_sync(qfr[di], &qh[qg * 16][di * 16], QSC_LD);
     const float w = rsqrtf((float) QSA_DIM);
 
-    for (int pg = 0; pg < QSC_PPC; ++pg) {
+    for (int pg = 0; pg < QSC_PPC; pg += QSC_PAGES) {
         const int j0 = (p0 + pg) * QSC_KEYS;
         if (j0 >= nv_max) break;
-        // One page-table lookup per page: QSC_KEYS == KVP_BLOCKS (48), so j0 .. j0 + 47 sit contiguously inside one page.
-        const __half* page_k = pooled + kvp_block(g, j0);
-        for (int e = tid; e < QSC_KEYS * QSA_DIM / 8; e += 256) {
+        const int j1 = j0 + QSC_KEYS;
+        const __half* pk0 = pooled + kvp_block(g, j0);
+        const __half* pk1 = j1 < nv_max ? pooled + kvp_block(g, j1) : nullptr;
+        for (int e = tid; e < QSC_PAGES * QSC_KEYS * QSA_DIM / 8; e += (int) blockDim.x) {
             const int k = e / (QSA_DIM / 8), c8 = (e % (QSA_DIM / 8)) * 8;
             uint4 u = make_uint4(0, 0, 0, 0);
-            if (j0 + k < nv_max)
-                u = *reinterpret_cast<const uint4*>(page_k + (size_t) k * QSA_DIM + c8);
+            const int j = j0 + k;
+            if (j < nv_max) {
+                const __half* pk = k < QSC_KEYS ? pk0 : pk1;
+                const int kk = k < QSC_KEYS ? k : k - QSC_KEYS;
+                u = *reinterpret_cast<const uint4*>(pk + (size_t) kk * QSA_DIM + c8);
+            }
             *reinterpret_cast<uint4*>(&kh[k][c8]) = u;
         }
         __syncthreads();
@@ -665,26 +678,25 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ 
         for (int kt = 0; kt < 3; ++kt) wmma::fill_fragment(fs[kt], 0.f);
 #pragma unroll
         for (int d0 = 0; d0 < QSA_DIM; d0 += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
-            wmma::load_matrix_sync(fa, &qh[warp * 16][d0], QSC_LD);
 #pragma unroll
             for (int kt = 0; kt < 3; ++kt) {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-                wmma::load_matrix_sync(fb, &kh[kt * 16][d0], QSC_LD);
-                wmma::mma_sync(fs[kt], fa, fb, fs[kt]);
+                wmma::load_matrix_sync(fb, &kh[pp * QSC_KEYS + kt * 16][d0], QSC_LD);
+                wmma::mma_sync(fs[kt], qfr[d0 / 16], fb, fs[kt]);
             }
         }
         __syncthreads();
-        // Reuse kh[0..47][0..135] (13,056 B) as float staging st[8][16][20] (10,240 B)
+        // Reuse kh (96 rows, 26,112 B) as float staging st[16][16][20] (20,480 B)
         float (*st)[16][QSC_SLD] = reinterpret_cast<float (*)[16][QSC_SLD]>(&kh[0][0]);
+        const int jw = j0 + pp * QSC_KEYS;
 #pragma unroll
         for (int kt = 0; kt < 3; ++kt) {
-            const int jt = j0 + kt * 16;
+            const int jt = jw + kt * 16;
             if (jt >= nv_max) break;
             wmma::store_matrix_sync(&st[warp][0][0], fs[kt], QSC_SLD, wmma::mem_row_major);
             __syncwarp();
             for (int e = lane; e < 4 * 16; e += 32) {
-                const int r = e / 16, c = e % 16, t = t0 + warp * 4 + r, j = jt + c;
+                const int r = e / 16, c = e % 16, t = t0 + qg * 4 + r, j = jt + c;
                 if (t >= T || j >= max_pools) continue;
                 float s = 0.f;
 #pragma unroll

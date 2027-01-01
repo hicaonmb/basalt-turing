@@ -715,7 +715,7 @@ __global__ void __launch_bounds__(512) k_idx_score_tc(const float* __restrict__ 
 // Two-card peer selection: when peer_cells != nullptr (only NCARD == 2), one kernel computes BOTH cards' selected cell
 // lists for this row (this card's into cells/n_cells, the other card's into peer_cells/peer_ncells), so each card
 // only runs half of the prompt's rows and sends the peer's slice over NVLink P2P.
-constexpr int QSA_SEL_THREADS = 1024;
+constexpr int QSA_SEL_THREADS = 1024, QSA_SEL_CAP = 256;   // per-warp buffer of keys >= the threshold
 __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* __restrict__ scores, int* __restrict__ cells,
                                                                 int* __restrict__ n_cells, int max_pools, const int* pos0p,
                                                                 int card, LaneRows lr,
@@ -736,6 +736,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
     const uint4* key4 = reinterpret_cast<const uint4*>(key + head_skip);
     __shared__ unsigned hist[256];
     __shared__ unsigned prefix_s, want_s;
+    __shared__ unsigned selbuf[QSA_SEL_THREADS / 32][QSA_SEL_CAP];
     unsigned prefix = 0, mask = 0, want = QSA_TOP;   // find the want-th largest among keys matching prefix on mask
     // Upper 16 bits of non-negative IEEE-754 float (stored directly in uint16_t): 2 radix passes (shift 8, 0).
     for (int shift = 8; shift >= 0; shift -= 8) {
@@ -818,39 +819,82 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
         if (rem) w_j_v0 = min(w_j1, w_j_v0 + (8 - rem));
     }
     const int w_j_v1 = max(w_j_v0, w_j_v0 + ((w_j1 - w_j_v0) & ~7));
-    int n_eq = 0, w_own = 0, w_p = 0;
-    for (int j = w_j0 + lane; j < w_j_v0; j += 32) {
-        const unsigned k = (unsigned) key[j] & mask;
-        n_eq += (k == thr);
-        if (k > thr) {
-            if (kv_card(j) == card) ++w_own;
-            else if (peer_cells) ++w_p;
+    int n_eq = 0, w_own = 0, w_p = 0, buf_n = 0;
+    bool ovf = false;
+    // Count the chunk and keep every key >= the threshold (bit 31: it ties) in index order in this warp's
+    // shared buffer, so the emit pass below does not have to read the scores again.
+    auto count_scalar = [&](int a, int b) {
+        for (int j0 = a; j0 < b; j0 += 32) {
+            const int j = j0 + lane;
+            const bool valid = j < b;
+            const unsigned k = valid ? ((unsigned) key[j] & mask) : 0u;
+            n_eq += (valid && k == thr);
+            if (valid && k > thr) {
+                if (kv_card(j) == card) ++w_own;
+                else if (peer_cells) ++w_p;
+            }
+            const bool cand = valid && k >= thr;
+            int scan = (int) cand;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int t = __shfl_up_sync(0xffffffffu, scan, o);
+                if (lane >= o) scan += t;
+            }
+            const int total = __shfl_sync(0xffffffffu, scan, 31);
+            if (!ovf) {
+                if (buf_n + total > QSA_SEL_CAP) {
+                    ovf = true;
+                } else {
+                    if (cand) selbuf[warp][buf_n + scan - 1] = (unsigned) j | (k == thr ? 0x80000000u : 0u);
+                    buf_n += total;
+                }
+            }
         }
-    }
-    for (int j = w_j_v0 + lane * 8; j + 8 <= w_j_v1; j += 256) {
-        const uint4 u = *reinterpret_cast<const uint4*>(key + j);
+    };
+    count_scalar(w_j0, w_j_v0);
+    for (int g = w_j_v0; g < w_j_v1; g += 256) {
+        const int j = g + lane * 8;
+        const bool valid = j + 8 <= w_j_v1;
+        const uint4 u = valid ? *reinterpret_cast<const uint4*>(key + j) : make_uint4(0, 0, 0, 0);
         const unsigned v[8] = {
             u.x & 0xffffu, u.x >> 16, u.y & 0xffffu, u.y >> 16,
             u.z & 0xffffu, u.z >> 16, u.w & 0xffffu, u.w >> 16
         };
+        unsigned kk[8];
+        bool cand[8];
+        int cand_n = 0;
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const unsigned k = v[e] & mask;
-            n_eq += (k == thr);
-            if (k > thr) {
+            kk[e] = k;
+            n_eq += (valid && k == thr);
+            if (valid && k > thr) {
                 if (kv_card(j + e) == card) ++w_own;
                 else if (peer_cells) ++w_p;
             }
+            cand[e] = valid && k >= thr;
+            cand_n += (int) cand[e];
+        }
+        int scan = cand_n;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int t = __shfl_up_sync(0xffffffffu, scan, o);
+            if (lane >= o) scan += t;
+        }
+        const int total = __shfl_sync(0xffffffffu, scan, 31);
+        if (!ovf) {
+            if (buf_n + total > QSA_SEL_CAP) {
+                ovf = true;
+            } else {
+                int pos = buf_n + scan - cand_n;
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    if (cand[e]) selbuf[warp][pos++] = (unsigned) (j + e) | (kk[e] == thr ? 0x80000000u : 0u);
+                buf_n += total;
+            }
         }
     }
-    for (int j = w_j_v1 + lane; j < w_j1; j += 32) {
-        const unsigned k = (unsigned) key[j] & mask;
-        n_eq += (k == thr);
-        if (k > thr) {
-            if (kv_card(j) == card) ++w_own;
-            else if (peer_cells) ++w_p;
-        }
-    }
+    count_scalar(w_j_v1, w_j1);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         n_eq += __shfl_xor_sync(0xffffffffu, n_eq, o);
@@ -878,22 +922,44 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
     // which blocks of the warp chunk are taken (ties: the first `want` by index), then how many this card owns (and peer)
     const int w_eq_start = warp > 0 ? s_eq[warp - 1] : 0;
     int own = 0, p_own = 0;
-    if (want > 0 && s_neq[warp] > 0 && w_eq_start < (int) want) {
+    const bool need_eq = (want > 0 && s_neq[warp] > 0 && w_eq_start < (int) want);
+    if (need_eq) {
         int eq_acc = w_eq_start;
-        for (int j0 = w_j0; j0 < w_j1; j0 += 32) {
-            const int j = j0 + lane;
-            const bool is_eq = (j < w_j1) && (((unsigned) key[j] & mask) == thr);
+        if (!ovf) {
+            for (int p0 = 0; p0 < buf_n; p0 += 32) {
+                const int pos = p0 + lane;
+                const bool valid = pos < buf_n;
+                const unsigned e = valid ? selbuf[warp][pos] : 0u;
+                const bool is_eq = valid && ((e >> 31) != 0);
 #if FNX_HIP
-            const unsigned eq_mask = (unsigned) __ballot_sync(0xffffffffull, is_eq);
+                const unsigned eq_mask = (unsigned) __ballot_sync(0xffffffffull, is_eq);
 #else
-            const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
+                const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
 #endif
-            if (is_eq && (eq_acc + __popc(eq_mask & ((1u << lane) - 1))) < (int) want) {
-                if (kv_card(j) == card) ++own;
-                else if (peer_cells) ++p_own;
+                if (is_eq && (eq_acc + __popc(eq_mask & ((1u << lane) - 1))) < (int) want) {
+                    const int j = (int) (e & 0x7fffffffu);
+                    if (kv_card(j) == card) ++own;
+                    else if (peer_cells) ++p_own;
+                }
+                eq_acc += __popc(eq_mask);
+                if (eq_acc >= (int) want) break;
             }
-            eq_acc += __popc(eq_mask);
-            if (eq_acc >= (int) want) break;
+        } else {
+            for (int j0 = w_j0; j0 < w_j1; j0 += 32) {
+                const int j = j0 + lane;
+                const bool is_eq = (j < w_j1) && (((unsigned) key[j] & mask) == thr);
+#if FNX_HIP
+                const unsigned eq_mask = (unsigned) __ballot_sync(0xffffffffull, is_eq);
+#else
+                const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
+#endif
+                if (is_eq && (eq_acc + __popc(eq_mask & ((1u << lane) - 1))) < (int) want) {
+                    if (kv_card(j) == card) ++own;
+                    else if (peer_cells) ++p_own;
+                }
+                eq_acc += __popc(eq_mask);
+                if (eq_acc >= (int) want) break;
+            }
         }
     }
 #pragma unroll
@@ -921,9 +987,45 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
     int p_out = warp > 0 ? s_eq[warp - 1] : 0;
     int* row = cells + (size_t) t * QSA_MAXSEL;
     int* prow = peer_cells ? peer_cells + (size_t) t * QSA_MAXSEL : nullptr;
-    {
+    if (!ovf) {
         int eq_acc = w_eq_start;
-        const bool need_eq = (want > 0 && s_neq[warp] > 0 && w_eq_start < (int) want);
+        for (int p0 = 0; p0 < buf_n; p0 += 32) {
+            const int pos = p0 + lane;
+            const bool valid = pos < buf_n;
+            const unsigned e = valid ? selbuf[warp][pos] : 0u;
+            const bool is_eq = valid && ((e >> 31) != 0);
+#if FNX_HIP
+            const unsigned eq_mask = (unsigned) __ballot_sync(0xffffffffull, is_eq);
+#else
+            const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
+#endif
+            const int j = (int) (e & 0x7fffffffu);
+            const bool take = valid && (!is_eq || (need_eq && (eq_acc + __popc(eq_mask & ((1u << lane) - 1))) < (int) want));
+            eq_acc += __popc(eq_mask);
+            const bool is_own = take && kv_card(j) == card;
+            const bool is_peer = take && prow && kv_card(j) != card;
+#if FNX_HIP
+            const unsigned m_own = (unsigned) __ballot_sync(0xffffffffull, is_own);
+            const unsigned m_peer = (unsigned) __ballot_sync(0xffffffffull, is_peer);
+#else
+            const unsigned m_own = __ballot_sync(0xffffffffu, is_own);
+            const unsigned m_peer = __ballot_sync(0xffffffffu, is_peer);
+#endif
+            if (is_own) {
+                const int pos_out = out + __popc(m_own & ((1u << lane) - 1));
+#pragma unroll
+                for (int m = 0; m < QSA_POOL; ++m) row[pos_out * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+            }
+            if (is_peer) {
+                const int ppos = p_out + __popc(m_peer & ((1u << lane) - 1));
+#pragma unroll
+                for (int m = 0; m < QSA_POOL; ++m) prow[ppos * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+            }
+            out += __popc(m_own);
+            p_out += __popc(m_peer);
+        }
+    } else {
+        int eq_acc = w_eq_start;
         auto emit_scalar = [&](int a, int b) {
             for (int j0 = a; j0 < b; j0 += 32) {
                 const int j = j0 + lane;

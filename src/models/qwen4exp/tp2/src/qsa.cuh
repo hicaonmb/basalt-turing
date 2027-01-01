@@ -715,7 +715,86 @@ __global__ void __launch_bounds__(512) k_idx_score_tc(const float* __restrict__ 
 // Two-card peer selection: when peer_cells != nullptr (only NCARD == 2), one kernel computes BOTH cards' selected cell
 // lists for this row (this card's into cells/n_cells, the other card's into peer_cells/peer_ncells), so each card
 // only runs half of the prompt's rows and sends the peer's slice over NVLink P2P.
-constexpr int QSA_SEL_THREADS = 1024, QSA_SEL_CAP = 256;   // per-warp buffer of keys >= the threshold
+constexpr int QSA_SEL_THREADS = 1024, QSA_SEL_CAP = 240;   // per-warp candidate buffer (keys >= the threshold bin)
+// candidate entries in the buffer before compaction: [19-bit block index][4-bit score tail][1: above the threshold bin]
+constexpr int QSA_SEL_J_BITS = 19, QSA_SEL_LOW_SHIFT = 19, QSA_SEL_ABOVE_BIT = 23;
+
+// The first bin whose cumulative count from the highest bin downward reaches want; prefix_s gets the bin (shifted into
+// place), want_s the number still to take from it.  BINS is a power of two and SHIFT its low bit position.
+template <int BINS, int SHIFT>
+__device__ __forceinline__ void qsa_find_bin(unsigned* __restrict__ hist, unsigned prefix, unsigned want,
+                                             unsigned* __restrict__ prefix_s, unsigned* __restrict__ want_s) {
+    if (threadIdx.x < 32) {
+        constexpr int BPL = BINS / 32;
+        const int lane = threadIdx.x;
+        const int hi = BINS - 1 - BPL * lane;
+        unsigned own = 0;
+        for (int i = 0; i < BPL; ++i) own += hist[hi - i];
+        unsigned before = own;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const unsigned v = __shfl_up_sync(0xffffffffu, before, o);
+            if (lane >= o) before += v;
+        }
+        before -= own;
+        const unsigned hit = __ballot_sync(0xffffffffu, before + own >= want);
+        const int first = hit ? __ffs(hit) - 1 : 31;
+        if (lane == first) {
+            unsigned acc = before;
+            int b = hi - (BPL - 1);
+            for (int i = 0; i < BPL; ++i) {
+                const int bb = hi - i;
+                if (bb == 0 || acc + hist[bb] >= want) {
+                    b = bb;
+                    break;
+                }
+                acc += hist[bb];
+            }
+            *prefix_s = prefix | ((unsigned) b << SHIFT);
+            *want_s = want - acc;
+        }
+    }
+}
+// e-th of the eight 16-bit keys in a uint4, without keeping them in eight registers
+__device__ __forceinline__ unsigned qsa_u16(const uint4& u, int e) {
+    switch (e) {
+        case 0: return u.x & 0xffffu;
+        case 1: return u.x >> 16;
+        case 2: return u.y & 0xffffu;
+        case 3: return u.y >> 16;
+        case 4: return u.z & 0xffffu;
+        case 5: return u.z >> 16;
+        case 6: return u.w & 0xffffu;
+        default: return u.w >> 16;
+    }
+}
+// Add 32 keys (one per lane) to a 32-bit histogram.  When many valid lanes share the first valid lane's bin (the
+// long prompts' score distribution is very concentrated), coalesce those into one atomic; otherwise use one atomic
+// per key.  Used by the low-4 second pass; the top-12 first pass adds each key directly.  Must be called by all 32
+// lanes of the warp.
+__device__ __forceinline__ void qsa_hist_add(unsigned* __restrict__ h, unsigned bin, bool valid, int lane) {
+#if FNX_HIP
+    const unsigned long long all = 0xffffffffull;
+#else
+    const unsigned all = 0xffffffffu;
+#endif
+    const unsigned vmask = (unsigned) __ballot_sync(all, valid);
+    if (!vmask) return;
+    if (__popc(vmask) < 4) {
+        if (valid) atomicAdd(&h[bin], 1u);
+        return;
+    }
+    const int ref = __ffs(vmask) - 1;
+    const unsigned bref = __shfl_sync(0xffffffffu, bin, ref);
+    const unsigned m = (unsigned) __ballot_sync(all, valid && bin == bref);
+    const int nm = __popc(m);
+    if (nm >= 4) {
+        if (lane == ref) atomicAdd(&h[bref], (unsigned) nm);
+        if (valid && bin != bref) atomicAdd(&h[bin], 1u);
+    } else if (valid) {
+        atomicAdd(&h[bin], 1u);
+    }
+}
 __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* __restrict__ scores, int* __restrict__ cells,
                                                                 int* __restrict__ n_cells, int max_pools, const int* pos0p,
                                                                 int card, LaneRows lr,
@@ -734,81 +813,6 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
     const int head_skip = min(nv, (int) (((16u - (unsigned) (kaddr & 15u)) & 15u) >> 1));
     const int nv8 = (nv - head_skip) / 8;
     const uint4* key4 = reinterpret_cast<const uint4*>(key + head_skip);
-    __shared__ unsigned hist[256];
-    __shared__ unsigned prefix_s, want_s;
-    __shared__ unsigned selbuf[QSA_SEL_THREADS / 32][QSA_SEL_CAP];
-    unsigned prefix = 0, mask = 0, want = QSA_TOP;   // find the want-th largest among keys matching prefix on mask
-    // Upper 16 bits of non-negative IEEE-754 float (stored directly in uint16_t): 2 radix passes (shift 8, 0).
-    for (int shift = 8; shift >= 0; shift -= 8) {
-        for (int b = tid; b < 256; b += QSA_SEL_THREADS) hist[b] = 0;
-        __syncthreads();
-        if (tid < head_skip) {
-            const unsigned k = (unsigned) key[tid];
-            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
-        }
-        for (int i0 = 0; i0 < nv8; i0 += QSA_SEL_THREADS) {
-            const int i = i0 + tid;
-            const uint4 u = i < nv8 ? key4[i] : make_uint4(0, 0, 0, 0);
-            const unsigned v[8] = {
-                u.x & 0xffffu, u.x >> 16, u.y & 0xffffu, u.y >> 16,
-                u.z & 0xffffu, u.z >> 16, u.w & 0xffffu, u.w >> 16
-            };
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const bool in = (i < nv8) && ((v[e] & mask) == prefix);
-                const unsigned bin = in ? ((v[e] >> shift) & 255u) : 256u;
-#if FNX_HIP
-                const unsigned peers = (unsigned) __match_any_sync(0xffffffffull, bin);   // HIP wants a 64-bit mask (wave32: the high half is empty)
-#else
-                const unsigned peers = __match_any_sync(0xffffffffu, bin);
-#endif
-                if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
-            }
-        }
-        for (int j = head_skip + nv8 * 8 + tid; j < nv; j += QSA_SEL_THREADS) {
-            const unsigned k = (unsigned) key[j];
-            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
-        }
-        __syncthreads();
-        if (tid < 32) {   // the highest bin b > 0 where the count from 255 down reaches want, else 0; acc: the count above b
-            const int lane = tid, hi = 255 - 8 * lane;   // lane l: bins hi .. hi - 7
-            unsigned own = 0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) own += hist[hi - i];
-            unsigned before = own;   // inclusive scan over the lanes (higher bins first), then exclusive
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const unsigned v = __shfl_up_sync(0xffffffffu, before, o);
-                if (lane >= o) before += v;
-            }
-            before -= own;
-            const unsigned hit = __ballot_sync(0xffffffffu, before + own >= want);
-            const int first = hit ? __ffs(hit) - 1 : 31;
-            if (lane == first) {
-                unsigned acc = before;
-                int b = hi - 7;
-                for (int i = 0; i < 8; ++i) {
-                    const int bb = hi - i;
-                    if (bb == 0 || acc + hist[bb] >= want) {
-                        b = bb;
-                        break;
-                    }
-                    acc += hist[bb];
-                }
-                prefix_s = prefix | ((unsigned) b << shift);
-                want_s = want - acc;
-            }
-        }
-        __syncthreads();
-        prefix = prefix_s;
-        want = want_s;
-        mask |= 255u << shift;
-        __syncthreads();
-        if (want == 0) break;
-    }
-    // prefix: the threshold key (masked to top 16 bits); `want` ties at it are kept (the first by index).
-    // Warp-contiguous chunks so every warp reads 128-byte coalesced segments instead of stride-200 scalar loads (6x faster!).
-    const unsigned thr = prefix;
     const int warp = tid >> 5, lane = tid & 31;
     constexpr int n_warps = QSA_SEL_THREADS / 32;
     const int w_chunk = ((nv + n_warps - 1) / n_warps + 31) & ~31;
@@ -819,22 +823,208 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
         if (rem) w_j_v0 = min(w_j1, w_j_v0 + (8 - rem));
     }
     const int w_j_v1 = max(w_j_v0, w_j_v0 + ((w_j1 - w_j_v0) & ~7));
+    // 16 KiB histogram + 32 x 240 candidate entries fit the 48 KiB per-block shared limit
+    __shared__ unsigned hist[4096];
+    __shared__ unsigned prefix_s, want_s;
+    __shared__ unsigned selbuf[QSA_SEL_THREADS / 32][QSA_SEL_CAP];
+    unsigned prefix = 0, mask = 0, want = QSA_TOP;   // find the want-th largest among keys matching prefix on mask
+    bool bovf = nv > (1 << QSA_SEL_J_BITS);
+    // Upper 16 bits of non-negative IEEE-754 float (stored directly in uint16_t): a first pass on the top 12 bits
+    // (a 4096-bin histogram), then a second on the remaining 4 bits of the threshold bin.  The second pass also
+    // keeps every key at or above the threshold bin as a candidate and compacts below.
+    for (int b = tid; b < 4096; b += QSA_SEL_THREADS) hist[b] = 0;
+    __syncthreads();
+    if (tid < head_skip) {
+        const unsigned k = (unsigned) key[tid];
+        atomicAdd(&hist[(k >> 4) & 4095u], 1u);
+    }
+    for (int i0 = 0; i0 < nv8; i0 += QSA_SEL_THREADS) {
+        const int i = i0 + tid;
+        const bool valid = i < nv8;
+        const uint4 u = valid ? key4[i] : make_uint4(0, 0, 0, 0);
+        const unsigned v[8] = {
+            u.x & 0xffffu, u.x >> 16, u.y & 0xffffu, u.y >> 16,
+            u.z & 0xffffu, u.z >> 16, u.w & 0xffffu, u.w >> 16
+        };
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const unsigned bin = valid ? ((v[e] >> 4) & 4095u) : 0u;
+            if (valid) atomicAdd(&hist[bin], 1u);
+        }
+    }
+    for (int j = head_skip + nv8 * 8 + tid; j < nv; j += QSA_SEL_THREADS) {
+        const unsigned k = (unsigned) key[j];
+        atomicAdd(&hist[(k >> 4) & 4095u], 1u);
+    }
+    __syncthreads();
+    qsa_find_bin<4096, 4>(hist, 0, want, &prefix_s, &want_s);
+    __syncthreads();
+    prefix = prefix_s;
+    want = want_s;
+    mask = 0xfff0u;
+    // The candidate buffer has room for all keys at or above the threshold bin only if their total (the keys above
+    // the bin and the keys in it) fits every warp's share.  When the bin is too crowded, skip packing entirely and
+    // use the old full-row count/emit for the block instead of filling and overflowing the buffers.
+    const bool pack_ok = !bovf && (int) (QSA_TOP - want) + (int) hist[(prefix >> 4) & 4095u] <=
+                                         n_warps * QSA_SEL_CAP;
+    if (!pack_ok) bovf = true;
+    // prefix: the top 12 bits of the threshold bin; the second pass resolves the low 4 bits.
+    // Warp-contiguous chunks so every warp reads 128-byte coalesced segments instead of stride-200 scalar loads (6x faster!).
     int n_eq = 0, w_own = 0, w_p = 0, buf_n = 0;
     bool ovf = false;
-    // Count the chunk and keep every key >= the threshold (bit 31: it ties) in index order in this warp's
-    // shared buffer, so the emit pass below does not have to read the scores again.
-    auto count_scalar = [&](int a, int b) {
-        for (int j0 = a; j0 < b; j0 += 32) {
-            const int j = j0 + lane;
-            const bool valid = j < b;
-            const unsigned k = valid ? ((unsigned) key[j] & mask) : 0u;
-            n_eq += (valid && k == thr);
-            if (valid && k > thr) {
-                if (kv_card(j) == card) ++w_own;
-                else if (peer_cells) ++w_p;
+    // Second pass: count the low 4 bits of the keys in the threshold bin and, in index order, keep every key >=
+    // that bin (the top 12 bits above it, or in it) in this warp's buffer.  A key that overflows the buffer makes
+    // that warp fall back to the old full-row count/emit below; the counts of the histogram still finish.
+    if (want != 0) {
+        if (tid < 32) hist[tid] = 0;
+        __syncthreads();
+        auto pass2_scalar = [&](int a, int b) {
+            for (int j0 = a; j0 < b; j0 += 32) {
+                const int j = j0 + lane;
+                const bool valid = j < b;
+                const unsigned k = valid ? (unsigned) key[j] : 0u;
+                const bool in = valid && ((k & 0xfff0u) == prefix);
+                const unsigned bin = in ? (k & 15u) : 0u;
+                qsa_hist_add(hist, bin, in, lane);
+                if (!bovf) {
+                    const bool broad = valid && ((k & 0xfff0u) >= prefix);
+                    int scan = (int) broad;
+#pragma unroll
+                    for (int o = 1; o < 32; o <<= 1) {
+                        const int t = __shfl_up_sync(0xffffffffu, scan, o);
+                        if (lane >= o) scan += t;
+                    }
+                    const int total = __shfl_sync(0xffffffffu, scan, 31);
+                    if (buf_n + total > QSA_SEL_CAP) {
+                        bovf = true;
+                    } else {
+                        if (broad) {
+                            const unsigned above = ((k & 0xfff0u) > prefix) ? 1u : 0u;
+                            selbuf[warp][buf_n + scan - 1] = (unsigned) j | ((k & 15u) << QSA_SEL_LOW_SHIFT) |
+                                                             (above << QSA_SEL_ABOVE_BIT);
+                        }
+                        buf_n += total;
+                    }
+                }
             }
-            const bool cand = valid && k >= thr;
-            int scan = (int) cand;
+        };
+        pass2_scalar(w_j0, w_j_v0);
+        for (int g = w_j_v0; g < w_j_v1; g += 256) {
+            const int j = g + lane * 8;
+            const bool valid = j + 8 <= w_j_v1;
+            const uint4 u = valid ? *reinterpret_cast<const uint4*>(key + j) : make_uint4(0, 0, 0, 0);
+            unsigned bm = 0;
+            int bn = 0;
+            {
+                const unsigned v[8] = {
+                    u.x & 0xffffu, u.x >> 16, u.y & 0xffffu, u.y >> 16,
+                    u.z & 0xffffu, u.z >> 16, u.w & 0xffffu, u.w >> 16
+                };
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const unsigned k = v[e];
+                    const bool in = valid && ((k & 0xfff0u) == prefix);
+                    const unsigned bin = in ? (k & 15u) : 0u;
+                    qsa_hist_add(hist, bin, in, lane);
+                    if (!bovf && valid && ((k & 0xfff0u) >= prefix)) {
+                        bm |= 1u << e;
+                        ++bn;
+                    }
+                }
+            }
+            if (!bovf) {
+                int scan = bn;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int t = __shfl_up_sync(0xffffffffu, scan, o);
+                    if (lane >= o) scan += t;
+                }
+                const int total = __shfl_sync(0xffffffffu, scan, 31);
+                if (buf_n + total > QSA_SEL_CAP) {
+                    bovf = true;
+                } else {
+                    int pos = buf_n + scan - bn;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        if (!((bm >> e) & 1u)) continue;
+                        const unsigned k = qsa_u16(u, e);
+                        const unsigned above = ((k & 0xfff0u) > prefix) ? 1u : 0u;
+                        selbuf[warp][pos++] = (unsigned) (j + e) | ((k & 15u) << QSA_SEL_LOW_SHIFT) |
+                                              (above << QSA_SEL_ABOVE_BIT);
+                    }
+                    buf_n += total;
+                }
+            }
+        }
+        pass2_scalar(w_j_v1, w_j1);
+        __syncthreads();
+        qsa_find_bin<32, 0>(hist, prefix, want, &prefix_s, &want_s);
+        __syncthreads();
+        prefix = prefix_s;
+        want = want_s;
+        mask = 0xffffu;
+    } else {
+        bovf = true;
+    }
+    const unsigned thr = prefix;
+    if (bovf) {
+        // The candidate buffer could not hold the whole threshold bin (or the index is too wide for its 19 bits):
+        // count this warp's keys and keep the exact keys >= the threshold in index order, like the old path.
+        ovf = false;
+        buf_n = 0;
+        auto count_scalar = [&](int a, int b) {
+            for (int j0 = a; j0 < b; j0 += 32) {
+                const int j = j0 + lane;
+                const bool valid = j < b;
+                const unsigned k = valid ? ((unsigned) key[j] & mask) : 0u;
+                n_eq += (valid && k == thr);
+                if (valid && k > thr) {
+                    if (kv_card(j) == card) ++w_own;
+                    else if (peer_cells) ++w_p;
+                }
+                const bool cand = valid && k >= thr;
+                int scan = (int) cand;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int t = __shfl_up_sync(0xffffffffu, scan, o);
+                    if (lane >= o) scan += t;
+                }
+                const int total = __shfl_sync(0xffffffffu, scan, 31);
+                if (!ovf) {
+                    if (buf_n + total > QSA_SEL_CAP) {
+                        ovf = true;
+                    } else {
+                        if (cand) selbuf[warp][buf_n + scan - 1] = (unsigned) j | (k == thr ? 0x80000000u : 0u);
+                        buf_n += total;
+                    }
+                }
+            }
+        };
+        count_scalar(w_j0, w_j_v0);
+        for (int g = w_j_v0; g < w_j_v1; g += 256) {
+            const int j = g + lane * 8;
+            const bool valid = j + 8 <= w_j_v1;
+            const uint4 u = valid ? *reinterpret_cast<const uint4*>(key + j) : make_uint4(0, 0, 0, 0);
+            const unsigned v[8] = {
+                u.x & 0xffffu, u.x >> 16, u.y & 0xffffu, u.y >> 16,
+                u.z & 0xffffu, u.z >> 16, u.w & 0xffffu, u.w >> 16
+            };
+            unsigned kk[8];
+            bool cand[8];
+            int cand_n = 0;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const unsigned k = v[e] & mask;
+                kk[e] = k;
+                n_eq += (valid && k == thr);
+                if (valid && k > thr) {
+                    if (kv_card(j + e) == card) ++w_own;
+                    else if (peer_cells) ++w_p;
+                }
+                cand[e] = valid && k >= thr;
+                cand_n += (int) cand[e];
+            }
+            int scan = cand_n;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
                 const int t = __shfl_up_sync(0xffffffffu, scan, o);
@@ -845,56 +1035,48 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
                 if (buf_n + total > QSA_SEL_CAP) {
                     ovf = true;
                 } else {
-                    if (cand) selbuf[warp][buf_n + scan - 1] = (unsigned) j | (k == thr ? 0x80000000u : 0u);
+                    int pos = buf_n + scan - cand_n;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        if (cand[e]) selbuf[warp][pos++] = (unsigned) (j + e) | (kk[e] == thr ? 0x80000000u : 0u);
                     buf_n += total;
                 }
             }
         }
-    };
-    count_scalar(w_j0, w_j_v0);
-    for (int g = w_j_v0; g < w_j_v1; g += 256) {
-        const int j = g + lane * 8;
-        const bool valid = j + 8 <= w_j_v1;
-        const uint4 u = valid ? *reinterpret_cast<const uint4*>(key + j) : make_uint4(0, 0, 0, 0);
-        const unsigned v[8] = {
-            u.x & 0xffffu, u.x >> 16, u.y & 0xffffu, u.y >> 16,
-            u.z & 0xffffu, u.z >> 16, u.w & 0xffffu, u.w >> 16
-        };
-        unsigned kk[8];
-        bool cand[8];
-        int cand_n = 0;
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const unsigned k = v[e] & mask;
-            kk[e] = k;
-            n_eq += (valid && k == thr);
-            if (valid && k > thr) {
-                if (kv_card(j + e) == card) ++w_own;
+        count_scalar(w_j_v1, w_j1);
+    } else {
+        // The buffer holds every key >= the threshold bin, in index order.  Drop the keys below the threshold,
+        // mark the exact ties, count them, and compact the rest in place.  The write positions never pass the
+        // batch's read positions, and every thread has read its entry before any write.
+        const unsigned b0 = thr & 15u;
+        int new_n = 0;
+        for (int p0 = 0; p0 < buf_n; p0 += 32) {
+            const int pos = p0 + lane;
+            const bool valid = pos < buf_n;
+            const unsigned e = valid ? selbuf[warp][pos] : 0u;
+            const int j = (int) (e & ((1u << QSA_SEL_J_BITS) - 1u));
+            const unsigned low = (e >> QSA_SEL_LOW_SHIFT) & 15u;
+            const bool above = ((e >> QSA_SEL_ABOVE_BIT) & 1u) != 0;
+            const bool take = valid && (above || low >= b0);
+            const bool tie = take && !above && low == b0;
+            n_eq += (int) tie;
+            if (take && !tie) {
+                if (kv_card(j) == card) ++w_own;
                 else if (peer_cells) ++w_p;
             }
-            cand[e] = valid && k >= thr;
-            cand_n += (int) cand[e];
-        }
-        int scan = cand_n;
+            int scan = (int) take;
 #pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int t = __shfl_up_sync(0xffffffffu, scan, o);
-            if (lane >= o) scan += t;
-        }
-        const int total = __shfl_sync(0xffffffffu, scan, 31);
-        if (!ovf) {
-            if (buf_n + total > QSA_SEL_CAP) {
-                ovf = true;
-            } else {
-                int pos = buf_n + scan - cand_n;
-#pragma unroll
-                for (int e = 0; e < 8; ++e)
-                    if (cand[e]) selbuf[warp][pos++] = (unsigned) (j + e) | (kk[e] == thr ? 0x80000000u : 0u);
-                buf_n += total;
+            for (int o = 1; o < 32; o <<= 1) {
+                const int t = __shfl_up_sync(0xffffffffu, scan, o);
+                if (lane >= o) scan += t;
             }
+            const int total = __shfl_sync(0xffffffffu, scan, 31);
+            __syncwarp();
+            if (take) selbuf[warp][new_n + scan - 1] = (unsigned) j | (tie ? 0x80000000u : 0u);
+            new_n += total;
         }
+        buf_n = new_n;
     }
-    count_scalar(w_j_v1, w_j1);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         n_eq += __shfl_xor_sync(0xffffffffu, n_eq, o);

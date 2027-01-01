@@ -12,32 +12,40 @@ namespace {
 
 constexpr int GDN_PF_TT = 32;
 
+constexpr int GDN_PF_CONV_T = 64;
 __global__ void __launch_bounds__(HS) k_gdn_pf_conv(const float* __restrict__ qkvz, const float* __restrict__ hist,
                                                     const float* __restrict__ convw, const int* __restrict__ ctl,
-                                                    float* __restrict__ xc, int nk, int nv) {
-    const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x, c = h * HS + i;
+                                                    float* __restrict__ xc, int nk, int nv, int C) {
+    const int h = blockIdx.y, i = threadIdx.x, c = h * HS + i;
+    const int t0 = blockIdx.x * GDN_PF_CONV_T, t1 = min(t0 + GDN_PF_CONV_T, C);
+    if (t0 >= C) return;
     const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
     const float* hin = hist + (size_t) (((const unsigned*) ctl)[3] & 1u) * 3 * ch;
-    float win[4];
+    float prev[3];
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int r = t - 3 + k;
-        win[k] = r >= 0 ? qkvz[(size_t) r * row_stride + c] : hin[(size_t) (3 + r) * ch + c];
+    for (int k = 0; k < 3; ++k) {
+        const int r = t0 - 3 + k;
+        prev[k] = r >= 0 ? qkvz[(size_t) r * row_stride + c] : hin[(size_t) (3 + r) * ch + c];
     }
     const float w0 = convw[c * 4], w1 = convw[c * 4 + 1], w2 = convw[c * 4 + 2], w3 = convw[c * 4 + 3];
-    const float x = w0 * win[0] + w1 * win[1] + w2 * win[2] + w3 * win[3];
-    float y = x / (1.0f + __expf(-x));
-    if (h < 2 * nk) {   // q or k: the L2 norm over the head's HS channels, summed as k_gdn_core sums it
-        __shared__ float red[HS / 32];
-        const float ss = wsum(y * y);
-        if ((i & 31) == 0) red[i >> 5] = ss;
-        __syncthreads();
-        float sq = 0.f;
+    __shared__ float red[2][HS / 32];
+    for (int t = t0; t < t1; ++t) {
+        const float v = qkvz[(size_t) t * row_stride + c];
+        const float x = w0 * prev[0] + w1 * prev[1] + w2 * prev[2] + w3 * v;
+        prev[0] = prev[1], prev[1] = prev[2], prev[2] = v;
+        float y = x / (1.0f + __expf(-x));
+        if (h < 2 * nk) {   // q or k: the L2 norm over the head's HS channels, summed as k_gdn_core sums it
+            const int rb = (t - t0) & 1;
+            const float ss = wsum(y * y);
+            if ((i & 31) == 0) red[rb][i >> 5] = ss;
+            __syncthreads();
+            float sq = 0.f;
 #pragma unroll
-        for (int w = 0; w < HS / 32; ++w) sq += red[w];
-        y = y * rsqrtf(sq + 1e-6f);
+            for (int w = 0; w < HS / 32; ++w) sq += red[rb][w];
+            y = y * rsqrtf(sq + 1e-6f);
+        }
+        xc[(size_t) t * ch + c] = y;
     }
-    xc[(size_t) t * ch + c] = y;
 }
 
 __global__ void k_gdn_pf_hist(const float* __restrict__ qkvz, float* __restrict__ hist, const int* __restrict__ ctl, int ng,
@@ -444,6 +452,54 @@ __global__ void __launch_bounds__(HS) k_gdn_pf_norm(const float* __restrict__ qk
 #else
     *y = *y * rsqrtf(ms + eps) * nw[c] / (1.0f + __expf(-z));
 #endif
+}
+
+// the same norms, rounded to f16 directly: the prefill's ssm_out GEMM reads f16, so this replaces the later
+// f32 -> f16 pass over the whole y32 buffer. The value is the same f32 expression as above, then the same RN rounding
+// k_f32_f16 applies.
+__global__ void __launch_bounds__(HS) k_gdn_pf_norm_own_h16(const float* __restrict__ qkvz, const float* __restrict__ nw,
+                                                            const float* __restrict__ y32, __half* __restrict__ y16,
+                                                            int nk, int nv, float eps) {
+    const int t = blockIdx.x, lv = blockIdx.y, c = threadIdx.x;
+    const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
+    const float v = y32[(size_t) t * nv * HS + lv * HS + c];
+    __shared__ float red[HS / 32];
+    const float ss = wsum(v * v);
+    if ((c & 31) == 0) red[c >> 5] = ss;
+    __syncthreads();
+    float sq = 0.f;
+#pragma unroll
+    for (int w = 0; w < HS / 32; ++w) sq += red[w];
+    const float z = qkvz[(size_t) t * row_stride + ch + lv * HS + c];
+#if FNX_27B
+    const float yv = v * rsqrtf(sq / (float) HS + eps) * nw[c] * z / (1.0f + __expf(-z));
+#else
+    const float yv = v * rsqrtf(sq / (float) HS + eps) * nw[c] / (1.0f + __expf(-z));
+#endif
+    y16[(size_t) t * nv * HS + lv * HS + c] = __float2half_rn(yv);
+}
+
+__global__ void __launch_bounds__(HS) k_gdn_pf_norm_h16(const float* __restrict__ qkvz, const float* __restrict__ nw,
+                                                        const float* __restrict__ sq, const float* __restrict__ y32,
+                                                        __half* __restrict__ y16, int nk, int nv, float eps) {
+    const int t = blockIdx.x, lv = blockIdx.y, c = threadIdx.x;
+    const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
+    const float* sqv = sq + ((size_t) t * nv + lv) * GDN_Q;
+    const float ms = (sqv[0] + sqv[1] + sqv[2] + sqv[3]) / (float) HS;
+    const float v = y32[(size_t) t * nv * HS + lv * HS + c];
+    const float z = qkvz[(size_t) t * row_stride + ch + lv * HS + c];
+#if FNX_27B
+    const float yv = v * rsqrtf(ms + eps) * nw[c] * z / (1.0f + __expf(-z));
+#else
+    const float yv = v * rsqrtf(ms + eps) * nw[c] / (1.0f + __expf(-z));
+#endif
+    y16[(size_t) t * nv * HS + lv * HS + c] = __float2half_rn(yv);
+}
+
+// fallback when the scan fused the norm itself (NORM path): expand its f32 result to the f16 the GEMM reads
+__global__ void k_gdn_f32_f16(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
+        y[e] = __float2half_rn(x[e]);
 }
 
 }  // namespace

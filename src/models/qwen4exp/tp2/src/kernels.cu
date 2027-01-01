@@ -2182,10 +2182,11 @@ void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const
 
 static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a, const float* nw,
                        float* S, const int* ctl, int ng, int nk, int nv, const int* vmap, int C, float eps, float* xc, float* sq, float* y32,
-                       float* chw, void* st) {
+                       float* chw, void* st, uint16_t* y16) {
     cudaStream_t s = (cudaStream_t) st;
+    __half* yh = reinterpret_cast<__half*>(y16);
     const int ch = (2 * nk + nv) * HS;
-    k_gdn_pf_conv<<<dim3(C, 2 * nk + nv), HS, 0, s>>>(qkvz, hist, convw, ctl, xc, nk, nv);
+    k_gdn_pf_conv<<<dim3((C + GDN_PF_CONV_T - 1) / GDN_PF_CONV_T, 2 * nk + nv), HS, 0, s>>>(qkvz, hist, convw, ctl, xc, nk, nv, C);
     k_gdn_pf_hist<<<(ch + 255) / 256, 256, 0, s>>>(qkvz, hist, ctl, ng, C, nk, nv);
 #if FNX_GDN_TC_ON
     // FNX_PFX_GDN_TC: on by default on NVIDIA sm_80+ except for the IQ3_S-type sets (FNX_PFX_GDN_TC=0/1 overrides): Strata's tensor-core chunk scan (gdn_tc_prompt.cuh); false -> this card cannot run it, the sub-chunk kernels below do
@@ -2193,7 +2194,13 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
     const bool gdn_tc = gdn_tc_env >= 0 ? gdn_tc_env != 0 : g_gdn_tc_default.load();
     bool norm_done = false;
     if (gdn_tc && gdn_tc_run(xc, ab, dt, a, S, y32, nk, nv, vmap, C, s, qkvz, nw, eps, &norm_done)) {
-        if (!norm_done) k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
+        if (!norm_done) {
+            if (yh) k_gdn_pf_norm_own_h16<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, yh, nk, nv, eps);
+            else k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
+        } else if (yh) {
+            const size_t n = (size_t) C * nv * HS;
+            k_gdn_f32_f16<<<std::min<size_t>(4096, (n + 255) / 256), 256, 0, s>>>(y32, yh, n);
+        }
         ck_launch("gdn_prompt");
         return;
     }
@@ -2244,10 +2251,12 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
             std::fprintf(stderr, "gdn check: C %d, outputs %.3g, end state %.3g (largest difference over largest value)\n", C,
                          rel(y_ref, y), rel(s_ref, sn));
         }
-        k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
+        if (yh) k_gdn_pf_norm_own_h16<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, yh, nk, nv, eps);
+        else k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
     } else {
         k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, sq, nk, nv, vmap, C);
-        k_gdn_pf_norm<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, sq, y32, nk, nv, eps);
+        if (yh) k_gdn_pf_norm_h16<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, sq, y32, yh, nk, nv, eps);
+        else k_gdn_pf_norm<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, sq, y32, nk, nv, eps);
     }
     ck_launch("gdn_prompt");
 }
@@ -2255,10 +2264,10 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
 // card and printed to stderr each time 36 x 32768 rows (a 32K prompt through the 36 recurrent layers) have gone through it (the events are read a call late, nothing waits on the GPU)
 void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a, const float* nw,
                 float* S, const int* ctl, int ng, int nk, int nv, const int* vmap, int C, float eps, float* xc, float* sq, float* y32,
-                float* chw, void* st) {
+                float* chw, void* st, uint16_t* y16) {
     static const bool timed = fnx::env_int("FNX_GDN_TIME", 0) != 0;
     if (!timed) {
-        gdn_prompt_impl(qkvz, ab, hist, convw, dt, a, nw, S, ctl, ng, nk, nv, vmap, C, eps, xc, sq, y32, chw, st);
+        gdn_prompt_impl(qkvz, ab, hist, convw, dt, a, nw, S, ctl, ng, nk, nv, vmap, C, eps, xc, sq, y32, chw, st, y16);
         return;
     }
     struct Rec { cudaEvent_t e0, e1; int rows; };
@@ -2271,7 +2280,7 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
     Rec r{nullptr, nullptr, C};
     cudaEventCreate(&r.e0), cudaEventCreate(&r.e1);
     cudaEventRecord(r.e0, s);
-    gdn_prompt_impl(qkvz, ab, hist, convw, dt, a, nw, S, ctl, ng, nk, nv, vmap, C, eps, xc, sq, y32, chw, st);
+    gdn_prompt_impl(qkvz, ab, hist, convw, dt, a, nw, S, ctl, ng, nk, nv, vmap, C, eps, xc, sq, y32, chw, st, y16);
     cudaEventRecord(r.e1, s);
     d.pend.push_back(r);
     while (!d.pend.empty() && cudaEventQuery(d.pend.front().e1) == cudaSuccess) {

@@ -53,6 +53,7 @@ constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
 constexpr int NKH = 16, NVH = 48, HS = 128;            // recurrent: key heads, value heads, head size
 constexpr int NQH = 24, NKVH = 2, HD = 256, NROT = 64; // attention
 #endif
+constexpr int HC_RANK = FNX_Q4LITE ? 256 : LR;   // q4_lite pads the hyper-connection weights from 256 to LR; the rest is all zero
 constexpr int MAXT = 16;                               // rows per window
 // the slots an expert pool must hold so one window's picks (MAXT rows x TOPK experts, twice: the window in flight and the one being staged) all have a
 // place: ExpertCache's floor, the residency planner's floor (expert_residency.hpp) and the arena's keep (engine.cu) are all this

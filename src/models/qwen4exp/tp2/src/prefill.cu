@@ -745,12 +745,12 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     if (p.f16acc) {
         // pf_gemm's f16 path stages through up32: here up32 is the result, so stage through xh (free once lo is made)
         const __half one = __float2half(1.0f), zero = __float2half(0.0f);
-        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.xh,
+        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, HC_RANK, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.xh,
                          CUDA_R_16F, D, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16 (hc up)");
         k_f16_f32<<<grid_for((size_t) D * C), 256, 0, s>>>(p.xh, C, D, p.up32, D);
     } else {
         const float one = 1.0f, zero = 0.0f;
-        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
+        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, HC_RANK, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
                          CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm (hc up)");
     }
     step("gemm_up");
@@ -1851,8 +1851,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     k_f32_f16<<<grid_for((size_t) 2 * nv * N / 4), 256, 0, s>>>(L.ab, (size_t) 2 * nv * N, p.wh);
                     pf_gemm(p, p.wh, 2 * nv, N, xh_cur, C, p.ab, 2 * nv, s);
                     gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
-                               p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
-                    pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
+                               p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s, reinterpret_cast<uint16_t*>(p.xh));
+                    pf_dense_xh(p, L.ssm_out.s, N, nv * HS, C, p.bo_a, N, s, p.xh);
                     brk_end(c, s, 1);
                 } else {
                     brk_begin(c, s);

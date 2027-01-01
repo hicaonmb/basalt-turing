@@ -127,7 +127,7 @@ void attn_i8_set_default(bool on);
 bool attn_i8_default();
 void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
                 const float* nw, float* S, const int* ctl, int ng, int nk, int nv, const int* vmap, int C, float eps, float* xc,
-                float* sq, float* y32, float* chw, void* st);
+                float* sq, float* y32, float* chw, void* st, uint16_t* y16 = nullptr);
 size_t gdn_prompt_work_floats(int C, int nv);
 
 

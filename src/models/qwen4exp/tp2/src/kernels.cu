@@ -913,22 +913,38 @@ __global__ void __launch_bounds__(1024) k_ple_gate(const float* R, const float* 
 }
 
 // part 2 per channel: the dilated causal conv over the history (9 rows) and this window, silu, residual update
-// hsnap [MAXT][9][D]: the history kept when only the first n rows are (variant n - 1, n < T)
+// The history is rolled nine rows at a time, so a batch may hold many MAXT windows.  If hsnap is non-null, only the
+// last window of the batch writes hsnap [MAXT][9][D]: the history kept when only its first n rows are used.
 __global__ void k_ple_conv(float* R, const float* gated, const float* normd, const float* w, float* hist, float* hsnap, int T) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= D) return;
-    constexpr int H = 9, DIL = 3;
-    float pad[H + MAXT];
-    for (int i = 0; i < H; ++i) pad[i] = hist[i * D + ch];
-    for (int t = 0; t < T; ++t) pad[H + t] = normd[(size_t) t * D + ch];
+    constexpr int H = 9;
+    float r0 = hist[0 * D + ch], r1 = hist[1 * D + ch], r2 = hist[2 * D + ch];
+    float r3 = hist[3 * D + ch], r4 = hist[4 * D + ch], r5 = hist[5 * D + ch];
+    float r6 = hist[6 * D + ch], r7 = hist[7 * D + ch], r8 = hist[8 * D + ch];
+    const float w0 = w[ch * 4 + 0], w1 = w[ch * 4 + 1], w2 = w[ch * 4 + 2], w3 = w[ch * 4 + 3];
+    const int Tg = hsnap ? ((T - 1) % MAXT) + 1 : 1;
+    const int last0 = hsnap ? T - Tg : T;
     for (int t = 0; t < T; ++t) {
+        const float x = normd[(size_t) t * D + ch];
         float s = 0.f;
-        for (int k = 0; k < 4; ++k) s += w[ch * 4 + k] * pad[H + t - (3 - k) * DIL];
+        s += w0 * r0;   // the four taps at t - 9, t - 6, t - 3, t
+        s += w1 * r3;
+        s += w2 * r6;
+        s += w3 * x;
         R[(size_t) t * D + ch] += gated[(size_t) t * D + ch] + silu_(s);
+        r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7; r7 = r8; r8 = x;
+        if (hsnap && t >= last0 && t < T - 1) {
+            const int n = t - last0 + 1;   // 1 .. Tg - 1
+            float* h = hsnap + ((size_t) (n - 1) * H) * D + ch;
+            h[0 * D] = r0; h[1 * D] = r1; h[2 * D] = r2;
+            h[3 * D] = r3; h[4 * D] = r4; h[5 * D] = r5;
+            h[6 * D] = r6; h[7 * D] = r7; h[8 * D] = r8;
+        }
     }
-    for (int i = 0; i < H; ++i) hist[i * D + ch] = pad[T + i];
-    for (int n = 1; n < T; ++n)
-        for (int i = 0; i < H; ++i) hsnap[((size_t) (n - 1) * H + i) * D + ch] = pad[n + i];
+    hist[0 * D + ch] = r0; hist[1 * D + ch] = r1; hist[2 * D + ch] = r2;
+    hist[3 * D + ch] = r3; hist[4 * D + ch] = r4; hist[5 * D + ch] = r5;
+    hist[6 * D + ch] = r6; hist[7 * D + ch] = r7; hist[8 * D + ch] = r8;
 }
 
 // ---------------------------------------------------------------- ring sum (LL words: two fp16 values | tag << 32)
@@ -1644,7 +1660,13 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
               float* hist, float* hsnap, int T, float eps, void* st, float* scratch) {
     float* gated = scratch;   // gated, then normalized rows
     float* normd = scratch + (size_t) T * D;
-    k_ple_gate<<<dim3(HC, T), 1024, 0, (cudaStream_t) st>>>(R, key, value, nk, nq, nc, gated, normd, eps);
+    // gate in MAXT-row blocks (its 4*MAXT blocks leave room for the overlapped ring sums); the conv can stream a batch
+    for (int r0 = 0; r0 < T; r0 += MAXT) {
+        const int Tg = std::min(MAXT, T - r0);
+        k_ple_gate<<<dim3(HC, Tg), 1024, 0, (cudaStream_t) st>>>(R + (size_t) r0 * D, key + (size_t) r0 * D,
+                                                               value + (size_t) r0 * N, nk, nq, nc,
+                                                               gated + (size_t) r0 * D, normd + (size_t) r0 * D, eps);
+    }
     k_ple_conv<<<(D + 255) / 256, 256, 0, (cudaStream_t) st>>>(R, gated, normd, convw, hist, hsnap, T);
     ck_launch("ple_post");
 }

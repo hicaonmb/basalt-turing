@@ -284,7 +284,8 @@ void route_trace(const int* topi, int n, int layer, unsigned* trace, unsigned lo
 int kv_rows_per_card(int n_ctx);
 
 // per-layer token embedding block (layer 1)
-// hsnap [MAXT][9][D]: the history left by keeping only the first n rows (at n - 1), for cutting a window back
+// hsnap (may be null) [MAXT][9][D]: if set, the last MAXT window of the T rows writes the history left by keeping
+// only its first n rows (at n - 1), for cutting a window back
 void ple_post(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
               const float* convw, float* hist, float* hsnap, int T, float eps, void* st, float* scratch);   // scratch: 2 T D floats, apart from key
 

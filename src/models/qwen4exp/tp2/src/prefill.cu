@@ -44,6 +44,10 @@ namespace fnx {
 namespace {
 
 constexpr size_t PF_WH = (size_t) 16 << 20;                      // halves: a dense matrix's f16 staging (larger ones go in slices)
+// PLE conv rows per launch: 18 MAXT windows; ple_tmp holds the batch's two T*D scratch arrays.  The gate still runs
+// in MAXT-row blocks (its 4*MAXT blocks leave room for the overlapped ring sums), and only the last batch of a chunk
+// writes the last window's hsnap.
+constexpr int PLE_BATCH = 18 * MAXT;
 
 // buffers carved from a block (aligned to 256 bytes); with base null it only sums the sizes
 struct Arena {
@@ -1102,7 +1106,7 @@ void Engine::prefill_alloc() {
         auto ple_set = [&](Arena& a) {
             p->ple_key = a.take<float>((size_t) pf_c_ * D);
             p->ple_val = a.take<float>((size_t) pf_c_ * N);
-            p->ple_tmp = a.take<float>((size_t) 2 * MAXT * D);
+            p->ple_tmp = a.take<float>((size_t) 2 * PLE_BATCH * D);
             // ple_emb is only read at PLE_LAYER (or in MTP prefill_draft before attn_set buffers are written)
             p->ple_emb = a.take<float>((size_t) pf_c_ * N);
         };
@@ -1859,11 +1863,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     apply = false;
                     pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
                     pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
-                    // per group (the conv history runs row by row); ple_tmp holds a group's gated and normed rows
-                    for (int g = 0; g < ng; ++g) {
-                        const int r0 = g * MAXT, Tg = std::min(MAXT, C - r0);
+                    // batches of PLE_BATCH rows: the conv history runs continuously; only the chunk's last window
+                    // needs its hsnap, so earlier batches skip the snapshot stores
+                    for (int r0 = 0; r0 < C; r0 += PLE_BATCH) {
+                        const int Tb = std::min(PLE_BATCH, C - r0);
                         ple_post(p.R + (size_t) r0 * D, p.ple_key + (size_t) r0 * D, p.ple_val + (size_t) r0 * N, w.ple_norm_key,
-                                 w.ple_norm_query, w.ple_norm_conv, w.ple_conv, b.ple_hist, b.ple_hsnap, Tg, eps, s, p.ple_tmp);
+                                 w.ple_norm_query, w.ple_norm_conv, w.ple_conv, b.ple_hist,
+                                 r0 + PLE_BATCH >= C ? b.ple_hsnap : nullptr, Tb, eps, s, p.ple_tmp);
                     }
                 }
                 if (!sa) {

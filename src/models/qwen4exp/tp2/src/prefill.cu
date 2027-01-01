@@ -492,6 +492,7 @@ struct Engine::Pf {
     // sets by the swap's number), hg_flags[set][piece] set by the other card's stream (the swap's number); rg_*: the same for the residual
     // streams R at the end of the pass (the draft layer reads every row of R).
     bool down_lt = false;                // the cublasLt algorithm was found (NVIDIA only; HIP never sets it, but the hyper-connection checks read it)
+    int down_lt_rows = LR;               // rows of the cublasLt down GEMM (HC_RANK when the 256-row path keeps the 288-row bits)
 #if !FNX_HIP
     // the hyper-connection down GEMM (320 x 10240, K = 10240) through cublasLt with ONE algorithm whose rows do not depend on the number of rows
     // (found at start by pf_lt_calibrate: the same rows at 2048 and 4096; when it also equals cublasGemmEx's choice at 4096 rows, mode 1 is
@@ -588,7 +589,8 @@ void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x,
     ckb(cublasSgemm(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, cols, x, cols, &zero, out, ldo), "sgemm");
 }
 #if !FNX_HIP
-// the Lt problem for n rows of the down GEMM (cached): out[t][r] = W[r] . X[t], W f16 [LR][D], X f16 [n][D], out f32 [n][LR]
+// the Lt problem for n rows of the down GEMM (cached): out[t][r] = W[r] . X[t], W f16 [LR][D], X f16 [n][D], out f32 [n][LR];
+// down_lt_rows is HC_RANK when the reduced-row GEMM was calibrated to keep the LR-row cublasGemmEx bits, else LR
 Engine::Pf::LtShape& pf_lt_shape(Engine::Pf& p, int n) {
     for (Engine::Pf::LtShape& s : p.lt_shapes)
         if (s.n == n) return s;
@@ -599,9 +601,10 @@ Engine::Pf::LtShape& pf_lt_shape(Engine::Pf& p, int n) {
     const cublasOperation_t t = CUBLAS_OP_T, nn = CUBLAS_OP_N;
     cublasLtMatmulDescSetAttribute(s.desc, CUBLASLT_MATMUL_DESC_TRANSA, &t, sizeof t);
     cublasLtMatmulDescSetAttribute(s.desc, CUBLASLT_MATMUL_DESC_TRANSB, &nn, sizeof nn);
-    cublasLtMatrixLayoutCreate(&s.a, CUDA_R_16F, D, LR, D);
+    const int m = p.down_lt_rows;
+    cublasLtMatrixLayoutCreate(&s.a, CUDA_R_16F, D, m, D);
     cublasLtMatrixLayoutCreate(&s.b, CUDA_R_16F, D, n, D);
-    cublasLtMatrixLayoutCreate(&s.c, CUDA_R_32F, LR, n, LR);
+    cublasLtMatrixLayoutCreate(&s.c, CUDA_R_32F, m, n, LR);
     cublasLtMatmulHeuristicResult_t chk;
     s.ok = cublasLtMatmulAlgoCheck(p.lt, s.desc, s.a, s.b, s.c, s.c, &p.down_algo, &chk) == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= p.lt_ws_bytes;
     return s;
@@ -615,11 +618,12 @@ bool pf_down_lt(Engine::Pf& p, const __half* W, const __half* X, int n, float* o
     ckb(cublasLtMatmul(p.lt, sh.desc, &one, W, sh.a, X, sh.b, &zero, out, sh.c, out, sh.c, &p.down_algo, p.lt_ws, p.lt_ws_bytes, s), "lt gemm");
     return true;
 }
-// at start: the algorithm for the down GEMM. Candidates come from cublasLt's heuristic at 4096 rows; one is taken when its first and second half of the rows
-// at 2048 equal its own at 4096 (the split's rows must not depend on how many rows there are). One that also equals cublasGemmEx's rows at 4096 bit for
-// bit is preferred (then the split is bit-identical to the unsplit path); mode 2 accepts any row-count-independent one (its last bits differ).
+// at start: the algorithm for the down GEMM. The unsplit path calls cublasGemmEx with M = LR (288) rows and C leading dimension LR; a cublasGemmEx
+// result at M = HC_RANK (256) is not bit-identical on every card (a different kernel's accumulation order).  So the 256-row cublasLt problem is
+// used only when its first HC_RANK rows at n = 2048 and n = 4096 equal the 288-row cublasGemmEx result at 4096, bit for bit; otherwise the old
+// 288-row cublasLt trial is used (and, for hcs_mode 2, its row-count-independent fallback, as before).
 void pf_lt_calibrate(Engine::Pf& p, cudaStream_t s) {
-    const int rows = LR, cols = D, C0 = 4096;
+    const int rows = LR, cols = D, C0 = 4096, ldc = LR;
     p.lt_ws_bytes = 4 << 20;
     ckc(cudaMalloc(&p.lt_ws, p.lt_ws_bytes), "lt workspace");
     own_dev(p.lt_ws);
@@ -638,7 +642,7 @@ void pf_lt_calibrate(Engine::Pf& p, cudaStream_t s) {
     float* dy = nullptr;
     ckc(cudaMalloc(&dw, hw.size() * 2), "calibrate");
     ckc(cudaMalloc(&dx, hx.size() * 2), "calibrate");
-    ckc(cudaMalloc(&dy, (size_t) C0 * rows * 4), "calibrate");
+    ckc(cudaMalloc(&dy, (size_t) C0 * ldc * 4), "calibrate");
     ckc(cudaMemcpyAsync(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice, s), "calibrate");
     ckc(cudaMemcpyAsync(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice, s), "calibrate");
     auto fetch = [&](size_t n) {
@@ -648,74 +652,105 @@ void pf_lt_calibrate(Engine::Pf& p, cudaStream_t s) {
         return v;
     };
     const float one = 1.0f, zero = 0.0f;
-    ckc(cudaMemsetAsync(dy, 0xFF, (size_t) C0 * rows * 4, s), "calibrate");
-    ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C0, cols, &one, dw, CUDA_R_16F, cols, dx, CUDA_R_16F, cols, &zero, dy, CUDA_R_32F, rows,
+    ckc(cudaMemsetAsync(dy, 0xFF, (size_t) C0 * ldc * 4, s), "calibrate");
+    ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C0, cols, &one, dw, CUDA_R_16F, cols, dx, CUDA_R_16F, cols, &zero, dy, CUDA_R_32F, ldc,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "calibrate gemm");
-    const std::vector<float> ref = fetch((size_t) C0 * rows);
-    Engine::Pf::LtShape sh4, sh2;
-    auto mk = [&](Engine::Pf::LtShape& sh, int n) {
-        sh.n = n;
-        cublasLtMatmulDescCreate(&sh.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-        const cublasOperation_t t = CUBLAS_OP_T, nn = CUBLAS_OP_N;
-        cublasLtMatmulDescSetAttribute(sh.desc, CUBLASLT_MATMUL_DESC_TRANSA, &t, sizeof t);
-        cublasLtMatmulDescSetAttribute(sh.desc, CUBLASLT_MATMUL_DESC_TRANSB, &nn, sizeof nn);
-        cublasLtMatrixLayoutCreate(&sh.a, CUDA_R_16F, cols, rows, cols);
-        cublasLtMatrixLayoutCreate(&sh.b, CUDA_R_16F, cols, n, cols);
-        cublasLtMatrixLayoutCreate(&sh.c, CUDA_R_32F, rows, n, rows);
+    const std::vector<float> ref = fetch((size_t) C0 * ldc);
+    auto eq_used = [&](const std::vector<float>& a, const std::vector<float>& b, int at, int n, int m) {
+        for (int t = 0; t < n; ++t)
+            if (std::memcmp(a.data() + (size_t) (at + t) * ldc, b.data() + (size_t) (at + t) * ldc, (size_t) m * 4) != 0) return false;
+        return true;
     };
-    mk(sh4, C0), mk(sh2, C0 / 2);
-    cublasLtMatmulPreference_t pref = nullptr;
-    cublasLtMatmulPreferenceCreate(&pref);
-    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &p.lt_ws_bytes, sizeof p.lt_ws_bytes);
-    std::vector<cublasLtMatmulHeuristicResult_t> cand(32);
-    int nc = 0;
-    if (cublasLtMatmulAlgoGetHeuristic(p.lt, sh4.desc, sh4.a, sh4.b, sh4.c, sh4.c, pref, 32, cand.data(), &nc) != CUBLAS_STATUS_SUCCESS) nc = 0;
-    bool exact = false, have_independent = false;
-    cublasLtMatmulAlgo_t independent{};
-    for (int i = 0; i < nc; ++i) {
-        cublasLtMatmulAlgo_t al = cand[(size_t) i].algo;
-        cublasLtMatmulHeuristicResult_t chk;
-        if (cand[(size_t) i].workspaceSize > p.lt_ws_bytes) continue;
-        if (cublasLtMatmulAlgoCheck(p.lt, sh2.desc, sh2.a, sh2.b, sh2.c, sh2.c, &al, &chk) != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > p.lt_ws_bytes) continue;
-        ckc(cudaMemsetAsync(dy, 0xFF, (size_t) C0 * rows * 4, s), "calibrate");
-        if (cublasLtMatmul(p.lt, sh4.desc, &one, dw, sh4.a, dx, sh4.b, &zero, dy, sh4.c, dy, sh4.c, &al, p.lt_ws, p.lt_ws_bytes, s) != CUBLAS_STATUS_SUCCESS) continue;
-        const std::vector<float> o4 = fetch((size_t) C0 * rows);
-        bool halves = true;
-        for (int h = 0; h < 2 && halves; ++h) {
-            ckc(cudaMemsetAsync(dy, 0xFF, (size_t) C0 * rows * 4, s), "calibrate");
-            if (cublasLtMatmul(p.lt, sh2.desc, &one, dw, sh2.a, dx + (size_t) h * (C0 / 2) * cols, sh2.b, &zero, dy + (size_t) h * (C0 / 2) * rows, sh2.c,
-                               dy + (size_t) h * (C0 / 2) * rows, sh2.c, &al, p.lt_ws, p.lt_ws_bytes, s) != CUBLAS_STATUS_SUCCESS) {
-                halves = false;
+    struct Calib { bool exact = false, independent = false; cublasLtMatmulAlgo_t algo{}, indep_algo{}; };
+    // candidates for an m-row down GEMM (A: D x m, B: D x n, C: m x n with leading dimension LR), checked to equal the reference's first m rows
+    // and to give the same rows at n = 2048 and n = 4096
+    auto try_calib = [&](int m) {
+        Calib out;
+        Engine::Pf::LtShape sh4, sh2;
+        auto mk = [&](Engine::Pf::LtShape& sh, int n) {
+            sh.n = n;
+            cublasLtMatmulDescCreate(&sh.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+            const cublasOperation_t t = CUBLAS_OP_T, nn = CUBLAS_OP_N;
+            cublasLtMatmulDescSetAttribute(sh.desc, CUBLASLT_MATMUL_DESC_TRANSA, &t, sizeof t);
+            cublasLtMatmulDescSetAttribute(sh.desc, CUBLASLT_MATMUL_DESC_TRANSB, &nn, sizeof nn);
+            cublasLtMatrixLayoutCreate(&sh.a, CUDA_R_16F, cols, m, cols);
+            cublasLtMatrixLayoutCreate(&sh.b, CUDA_R_16F, cols, n, cols);
+            cublasLtMatrixLayoutCreate(&sh.c, CUDA_R_32F, m, n, ldc);
+        };
+        mk(sh4, C0), mk(sh2, C0 / 2);
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &p.lt_ws_bytes, sizeof p.lt_ws_bytes);
+        std::vector<cublasLtMatmulHeuristicResult_t> cand(32);
+        int nc = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(p.lt, sh4.desc, sh4.a, sh4.b, sh4.c, sh4.c, pref, 32, cand.data(), &nc) != CUBLAS_STATUS_SUCCESS) nc = 0;
+        for (int i = 0; i < nc; ++i) {
+            cublasLtMatmulAlgo_t al = cand[(size_t) i].algo;
+            cublasLtMatmulHeuristicResult_t chk;
+            if (cand[(size_t) i].workspaceSize > p.lt_ws_bytes) continue;
+            if (cublasLtMatmulAlgoCheck(p.lt, sh2.desc, sh2.a, sh2.b, sh2.c, sh2.c, &al, &chk) != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > p.lt_ws_bytes) continue;
+            ckc(cudaMemsetAsync(dy, 0xFF, (size_t) C0 * ldc * 4, s), "calibrate");
+            if (cublasLtMatmul(p.lt, sh4.desc, &one, dw, sh4.a, dx, sh4.b, &zero, dy, sh4.c, dy, sh4.c, &al, p.lt_ws, p.lt_ws_bytes, s) != CUBLAS_STATUS_SUCCESS) continue;
+            const std::vector<float> o4 = fetch((size_t) C0 * ldc);
+            bool halves = true;
+            for (int h = 0; h < 2 && halves; ++h) {
+                ckc(cudaMemsetAsync(dy, 0xFF, (size_t) C0 * ldc * 4, s), "calibrate");
+                if (cublasLtMatmul(p.lt, sh2.desc, &one, dw, sh2.a, dx + (size_t) h * (C0 / 2) * cols, sh2.b, &zero,
+                                   dy + (size_t) h * (C0 / 2) * ldc, sh2.c, dy + (size_t) h * (C0 / 2) * ldc, sh2.c, &al, p.lt_ws, p.lt_ws_bytes, s) != CUBLAS_STATUS_SUCCESS) {
+                    halves = false;
+                    break;
+                }
+                const std::vector<float> o2 = fetch((size_t) C0 * ldc);
+                if (!eq_used(o2, o4, h * (C0 / 2), C0 / 2, m)) halves = false;
+            }
+            if (!halves) continue;
+            if (eq_used(o4, ref, 0, C0, m)) {
+                out.exact = true;
+                out.algo = al;
                 break;
             }
-            const std::vector<float> o2 = fetch((size_t) C0 * rows);
-            if (std::memcmp(o2.data() + (size_t) h * (C0 / 2) * rows, o4.data() + (size_t) h * (C0 / 2) * rows, (size_t) (C0 / 2) * rows * 4) != 0) halves = false;
+            if (!out.independent) {
+                out.independent = true;
+                out.indep_algo = al;
+            }
         }
-        if (!halves) continue;
-        if (std::memcmp(o4.data(), ref.data(), o4.size() * 4) == 0) {
-            p.down_algo = al;
+        cublasLtMatmulPreferenceDestroy(pref);
+        for (Engine::Pf::LtShape* sh : {&sh4, &sh2})
+            cublasLtMatmulDescDestroy(sh->desc), cublasLtMatrixLayoutDestroy(sh->a), cublasLtMatrixLayoutDestroy(sh->b), cublasLtMatrixLayoutDestroy(sh->c);
+        return out;
+    };
+    p.down_lt_rows = rows;
+    bool exact = false, independent = false;
+    if (HC_RANK != rows) {
+        const Calib c = try_calib(HC_RANK);
+        if (c.exact) {
+            p.down_lt_rows = HC_RANK;
+            p.down_algo = c.algo;
             p.down_lt = true;
             exact = true;
-            break;
-        }
-        if (!have_independent) {
-            independent = al;
-            have_independent = true;
         }
     }
-    if (!exact && have_independent && p.hcs_mode != 1) {
-        p.down_algo = independent;
-        p.down_lt = true;
+    if (!exact) {
+        const Calib c = try_calib(rows);
+        if (c.exact) {
+            p.down_lt_rows = rows;
+            p.down_algo = c.algo;
+            p.down_lt = true;
+            exact = true;
+        } else if (c.independent && p.hcs_mode != 1) {
+            p.down_lt_rows = rows;
+            p.down_algo = c.indep_algo;
+            p.down_lt = true;
+            independent = true;
+        }
     }
-    cublasLtMatmulPreferenceDestroy(pref);
-    for (Engine::Pf::LtShape* sh : {&sh4, &sh2}) {
-        cublasLtMatmulDescDestroy(sh->desc), cublasLtMatrixLayoutDestroy(sh->a), cublasLtMatrixLayoutDestroy(sh->b), cublasLtMatrixLayoutDestroy(sh->c);
-    }
+    const bool reduced = exact && p.down_lt_rows == HC_RANK && HC_RANK != rows;
     cudaFree(dw), cudaFree(dx), cudaFree(dy);
     std::fprintf(stderr, "fnx: prompt path card %d: hyper-connection down GEMM %s\n", p.dev,
-                 exact ? "through cublasLt with an algorithm that gives the same rows at 2048 and 4096 rows (and cublasGemmEx's at 4096)"
-                 : p.down_lt ? "through cublasLt with an algorithm whose rows do not depend on the number of rows (the split's results differ in the last bits from the unsplit path's)"
-                             : "has no usable row-count-independent algorithm: the split's results would differ in the last bits from the unsplit path's");
+                 exact ? (reduced ? "through cublasLt with a 256-row GEMM whose first 256 rows at 2048 and 4096 rows equal cublasGemmEx's 288-row result at 4096"
+                                  : "through cublasLt with an algorithm that gives the same rows at 2048 and 4096 rows (and cublasGemmEx's at 4096)")
+                 : independent ? "through cublasLt with an algorithm whose rows do not depend on the number of rows (the split's results differ in the last bits from the unsplit path's)"
+                               : "has no usable row-count-independent algorithm: the split's results would differ in the last bits from the unsplit path's");
 }
 #endif
 

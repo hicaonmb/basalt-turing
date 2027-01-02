@@ -741,11 +741,15 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         Dist q1;
         const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
-        if (!use_spec) {
+        // Reserve the anchor before writing draft cells. For sampling, keep the same window for a given
+        // prefix regardless of max_new: shortening it changes both RNG consumption and the last draw.
+        int draft_room = e_.max_ctx() - e_.pos() - 1;
+        if (!sample) draft_room = std::min(draft_room, max_new - produced - 1);
+        if (!use_spec || draft_room <= 0) {
             drafts.clear(), qs.clear();
             continue;
         }
-        drafts = lookup_drafts(ctx, LK_, d1, &lk_idx);
+        drafts = lookup_drafts(ctx, std::min(LK_, draft_room), d1, &lk_idx);
         qs.assign(drafts.size(), Dist{});
         if (!drafts.empty()) {   // the tokens after d1 follow from it and the context: fixed
             ++st.lookup_rounds;
@@ -755,7 +759,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // the MTP chain: each draft from the draft layer's own row for the one before
         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
         // chain cost prose ~0.9 ms a round)
-        const int k = !adapt ? K_ : std::min(K_, chain_len(DRAFT_CALL_MS) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
+        const int k = std::min(draft_room, !adapt ? K_ : std::min(K_, chain_len(DRAFT_CALL_MS) + (++mtp_chains % 4 ? 0 : 1)));
         mtp_round = true;
         drafts = {d1}, qs = {std::move(q1)};
         for (int j = 1; j < k; ++j) {

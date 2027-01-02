@@ -31,7 +31,6 @@ struct CardPool;
 // Engine::step), the lanes' n-gram lookup drafts (lookup), or those and the draft layer's chain, the draft layer then
 // reading every batched row (1 or unset). Read once; a value it does not know throws
 enum class BatchDrafts { off, lookup, mtp };
-BatchDrafts batch_drafts();
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
 bool ring_f32();
@@ -119,6 +118,7 @@ public:
     void df2_attach(df2::Bridge& br);
     bool df2_on() const { return df2_ != nullptr; }
     bool mtp_on() const { return mtp_ != nullptr; }   // a draft layer is attached (sfnx --draft none: neither this nor DFlash2)
+    BatchDrafts batch_drafts() const;
     struct Df2Req {
         int lane = 0, row0 = 0, used = 1, pos0 = 0, anchor = 0;   // rows row0 .. row0 + used - 1 of the last window were kept, the first at position pos0
         int tokens[df2::kDrafts] = {};

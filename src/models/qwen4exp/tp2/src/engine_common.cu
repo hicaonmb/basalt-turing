@@ -1053,7 +1053,7 @@ bool ring_f32() {
     return v == 1;
 }
 
-BatchDrafts batch_drafts() {
+BatchDrafts Engine::batch_drafts() const {
     static const BatchDrafts mode = [] {
         const char* e = std::getenv("FNX_BATCH_DRAFTS");
         if (!e || !std::strcmp(e, "1")) return BatchDrafts::mtp;
@@ -1061,6 +1061,7 @@ BatchDrafts batch_drafts() {
         if (!std::strcmp(e, "lookup")) return BatchDrafts::lookup;
         throw std::runtime_error(std::string("FNX_BATCH_DRAFTS: 0, lookup or 1, not '") + e + "'");
     }();
+    if (mode == BatchDrafts::mtp && !mtp_on() && !df2_on()) return BatchDrafts::off;
     return mode;
 }
 

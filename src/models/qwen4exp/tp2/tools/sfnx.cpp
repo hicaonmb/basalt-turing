@@ -493,8 +493,8 @@ struct Server {
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
         // every lane and every window graph now: what they take, taken before the first request
         for (int i = 1; i < a.batch; ++i) lane_for(i);
-        if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
-            dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
+        if (a.batch > 1 && e.batch_drafts() != fnx::BatchDrafts::off)
+            dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, e.batch_drafts());
         e.warm_graphs();
     }
 

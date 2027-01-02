@@ -122,6 +122,8 @@ struct CachedConv {
 // another
 struct ConvCache {
     std::vector<CachedConv> parked;
+    // A checkpoint may be shared by several parked prefixes and live lanes. Charge its storage once.
+    std::vector<std::weak_ptr<Engine::SeqState>> checkpoints;
     long clock = 0, evictions = 0;
     size_t budget = 0;   // bytes of host memory for parked conversations and checkpoints
 };
@@ -169,6 +171,7 @@ private:
     size_t bytes_held() const;
     void evict(size_t need);
     void park_live_();
+    bool park_state(Conv& c);
     void checkpoint(Conv& c);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)
     GenStats* timing_ = nullptr;   // generate()'s stats while it runs

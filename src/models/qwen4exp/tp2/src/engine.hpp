@@ -212,7 +212,8 @@ public:
         SeqState& operator=(const SeqState&) = delete;
         ~SeqState();
     };
-    std::shared_ptr<SeqState> save_state(bool kv);
+    // Returns null before allocating host buffers or copying if the state exceeds the cache allowance.
+    std::shared_ptr<SeqState> save_state(bool kv, size_t max_bytes = SIZE_MAX);
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);

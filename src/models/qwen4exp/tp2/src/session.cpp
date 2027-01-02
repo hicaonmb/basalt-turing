@@ -275,14 +275,15 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             if (!have) {
                 const auto t_root = std::chrono::steady_clock::now();
                 Conv c;
-                c.kv = e_.save_state(true);
                 for (const State& s : live_.ckpts)   // the checkpoints inside it (every ROOT_STEP)
                     if (s->tokens.size() < root) c.ckpts.push_back(s);
-                c.len = root;
-                c.used = ++cache_->clock;
-                cache_->parked.push_back(std::move(c));
-                std::fprintf(stderr, "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
-                             root, cache_->parked.back().ckpts.size(), ms_since(t_root));
+                if (park_state(c)) {
+                    c.len = root;
+                    c.used = ++cache_->clock;
+                    cache_->parked.push_back(std::move(c));
+                    std::fprintf(stderr, "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
+                                 root, cache_->parked.back().ckpts.size(), ms_since(t_root));
+                }
             }
         }
         checkpoint(live_);
@@ -294,18 +295,32 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
 }
 
 void Session::checkpoint(Conv& c) {
-    c.ckpts.push_back(e_.save_state(false));
+    State s = e_.save_state(false, cache_->budget);
+    if (!s) return;
+    cache_->checkpoints.push_back(s);
+    c.ckpts.push_back(std::move(s));
     while (c.ckpts.size() > MAX_CKPTS) c.ckpts.erase(c.ckpts.begin());
+    evict(0);
 }
 
 size_t Session::bytes_held() const {
     size_t t = 0;
-    for (const State& s : live_.ckpts) t += s->total();
-    for (const Conv& c : cache_->parked) {
-        t += c.kv->total();
-        for (const State& s : c.ckpts) t += s->total();
-    }
+    auto& ckpts = cache_->checkpoints;
+    ckpts.erase(std::remove_if(ckpts.begin(), ckpts.end(), [](const auto& s) { return s.expired(); }), ckpts.end());
+    for (const auto& s : ckpts) t += s.lock()->total();
+    for (const Conv& c : cache_->parked) t += c.kv->total();
     return t;
+}
+
+bool Session::park_state(Conv& c) {
+    size_t remaining = cache_->budget;
+    for (const State& s : c.ckpts) {
+        const size_t bytes = s->total();
+        if (bytes > remaining) return false;
+        remaining -= bytes;
+    }
+    c.kv = e_.save_state(true, remaining);
+    return c.kv != nullptr;
 }
 
 // the live sequence to host memory, if it is long enough to be worth the copy
@@ -316,8 +331,8 @@ void Session::park_live_() {
         if (p.kv->tokens == hist) return;
     Conv c;
     const auto t_park = std::chrono::steady_clock::now();
-    c.kv = e_.save_state(true);
     c.ckpts = live_.ckpts;
+    if (!park_state(c)) return;
     c.len = hist.size();
     c.used = live_.used;
     cache_->parked.push_back(std::move(c));
@@ -365,10 +380,9 @@ void Session::evict(size_t need) {
 
 CacheStats Session::cache_stats() const {
     CacheStats s;
-    s.checkpoints = (int) live_.ckpts.size();
-    for (const Conv& c : cache_->parked) s.checkpoints += (int) c.ckpts.size();
     s.parked = (int) cache_->parked.size();
     s.bytes = bytes_held();
+    s.checkpoints = (int) cache_->checkpoints.size();
     s.evictions = cache_->evictions;
     return s;
 }

@@ -582,12 +582,9 @@ void each_card_thread(int n, const std::function<void(int)>& f) {
         if (e) std::rethrow_exception(e);
 }
 
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, size_t max_bytes) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("save_state: a window is not committed");
     auto s = std::make_shared<SeqState>();
-    s->tokens = history_;
-    for (const Image& im : lanes_[(size_t) cur_].images)
-        if (im.cell + im.n <= pos_) s->images.push_back(Image{im.cell, im.n, im.nx, im.ny, nullptr});
     if (kv) ensure_pages(pos_);
     s->kv = kv;
     s->host.assign(NCARD, nullptr);
@@ -596,8 +593,14 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
     for (int c = 0; c < NCARD; ++c) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
-        size_t n = 0;
-        for (const auto& p : pieces[(size_t) c]) n += p.second;
+        for (const auto& p : pieces[(size_t) c]) s->bytes[c] += p.second;
+    }
+    if (s->total() > max_bytes) return nullptr;
+    s->tokens = history_;
+    for (const Image& im : lanes_[(size_t) cur_].images)
+        if (im.cell + im.n <= pos_) s->images.push_back(Image{im.cell, im.n, im.nx, im.ny, nullptr});
+    for (int c = 0; c < NCARD; ++c) {
+        const size_t n = s->bytes[c];
 #ifdef _WIN32
         s->host[c] = _aligned_malloc((n + 4095) / 4096 * 4096, 4096);
 #else
@@ -606,7 +609,6 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         if (!s->host[c])
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
                                      " MiB available)");
-        s->bytes[c] = n;
     }
     each_card_thread(NCARD, [&](int c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");

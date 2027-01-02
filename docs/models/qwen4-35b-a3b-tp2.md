@@ -2,7 +2,7 @@
 
 `bin/basalt-tp2` is a separate, opt-in executable that runs **Qwen4-35B-A3B** split tensor-parallel across two NVIDIA
 Turing cards (`sm_75`, for example 2x RTX 2080 Ti 22 GB) over NVLink/PCIe P2P.  It is the Qwen4-35B-A3B geometry of
-Strata's sFNX split engine, with the sm_75 kernels, the CUDA P2P rings and the MTP v2 drafter support ported into
+Strata's sFNX split engine, with the sm_75 kernels, the CUDA P2P rings and the MTP v2 and DFlash2 drafters ported into
 Basalt.  Every layer is sharded over both cards (attention heads, GDN heads, routed and shared experts, and the output
 vocabulary); the engine speaks sFNX's line protocol on stdin/stdout.
 
@@ -33,7 +33,9 @@ wanted.
 - On PCIe cards, `Resizable BAR` at full card size (the rings store into the peer's BAR1; the engine checks it).
 - A model converted for the split engine, from the Unsloth `Qwen4-35B-A3B` GGUF set:
   - trunk + PLE: `split-native-iq4nl-q8ple.gguf` (built by `tools/convert/qwen4_split_native.py`);
-  - MTP: `mtp-bf16/rt-lr288-v2/` (built by `tools/convert/qwen4_mtp_lr288.py`);
+  - for MTP, `mtp-bf16/rt-lr288-v2/` (built by `tools/convert/qwen4_mtp_lr288.py`);
+  - for DFlash2, a DF2P pack built by [dflash2_gguf_pack.py](../../src/models/qwen4exp/tp2/tools/dflash2_gguf_pack.py)
+    and the matching `draft_vocab.bin`;
   - for images: the release's `mmproj-F16.gguf` projector;
   - optionally an expert profile (`FNX_EXPERT_PROFILE=<file>`; the default is
     `src/models/qwen4exp/tp2/data/expert-routes.bin`), and `FNX_EXPERT_RAM_GIB=N` to keep N GiB of cold experts in
@@ -68,9 +70,16 @@ bin/basalt-tp2 --serve \
   --conversation-cache-mib 4096 --batch 1
 ```
 
+The bare engine defaults to MTP. For DFlash2, replace `--mtp DIR` and `--spec 2` with
+`--draft dflash2 --draft-model PACK --draft-vocab FILE --spec 7`. Use `--draft none` without draft files to
+decode one token per active slot per window.
+
 The process prints `INFO ...` and then `READY <ctx> stop`, and accepts the sFNX protocol on stdin:
 `GEN <max_new> [key=value ...] <ids>`, `BGEN <slot> ...`, `STOP`, `BSTOP <slot>`, `BYIELD <slot>`, `QUIT`.
 On start it prints `NVLink/CUDA P2P enabled between 2 cards ...` when the P2P rings are active.
+
+For sampling, `top_k=0` and `top_k=-1` disable the cutoff. Requests with no cutoff or `top_k` above 64 sort
+the full vocabulary. Greedy requests apply explicitly supplied repetition, frequency and presence penalties.
 
 Useful environment variables (the same names as the split engine): `FNX_EXPERT_RAM_GIB` (GiB of routed experts kept in
 RAM; `off` keeps every expert on the cards), `FNX_EXPERT_PROFILE` (expert route tallies in the
@@ -123,13 +132,12 @@ JSON object, tools, raw GBNF) in solo and, with `--max-running`, in batch slots;
 A grammar lane takes one row a window without drafts, while the other lanes keep theirs.  Images use Basalt's
 `bin/basalt-vision-tp2` sidecar (`"vision": "cpu"` or a GPU number such as `"2"`); the pack stores
 the projector and `tools/tp2_meta_pack.py` rewrites its F16 matrices to the BF16/F32 the encoder reads, which the
-F16 `sm_75` kernel converts on the way to the device.  DFlash2 is not built; the MTP drafter and n-gram lookup are.
+F16 `sm_75` kernel converts on the way to the device.
 
 ## Limits
 
 - `basalt-tp2` is a two-card TP2 engine for the Qwen4-35B-A3B (`q4lite`) shape only; it is not a mode of `bin/basalt`
   for other models.  Other Basalt models and `.basalt` packs still require a Blackwell card.
-- DFlash2 is not built into this port; the MTP drafter (`--mtp DIR`) and n-gram prompt lookup (`--lookup N`) are.
 - Images use Basalt's `bin/basalt-vision-tp2` sidecar and the release's mmproj.  The engine's `--vision` flag enables
   the GENI request line that receives the sidecar's SVE1 embeddings.
 - The image sidecar runs on the CPU or on an `sm_75` GPU (`"vision": "cpu"` or a GPU number); the GPU path uses the

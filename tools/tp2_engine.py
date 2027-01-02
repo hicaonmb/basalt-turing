@@ -19,23 +19,20 @@ ROOT = Path(__file__).resolve().parents[1]
 # the engine's grammar capability for other mounts.
 GRAMMAR_ENABLED = os.environ.get("BASALT_TP2_GRAMMAR", "1").strip().lower() not in ("0", "off", "false", "no")
 
-# Engine flags this adapter accepts; the server's flag checks only pass config words listed here.
-FLAGS = ("--native", "--mtp", "--draft", "--draft-model", "--draft-vocab", "--max-context", "--spec",
-         "--lookup", "--lookup-ngram", "--lookup-draft-tokens", "--draft-min-joint-p",
-         "--conversation-cache-mib", "--conversation-cache-slots", "--conversation-cache-disk-mib",
-         "--conversation-cache-dir", "--conversation-cache-min-tokens", "--conversation-cache-disk-min-tokens",
-         "--conversation-cache-eviction", "--prompt-cache", "--prompt-cache-every", "--prompt-cache-root",
-         "--checkpoint-pool-mib", "--batch", "--max-running") + (("--grammar",) if GRAMMAR_ENABLED else ()) + (
-         "--model", "--gpu", "--gpu-mode", "--gpu-share", "--vision-external")
-# Server-side settings the TP2 engine does not take: their value is consumed and left out.
-DROP_VALUE = frozenset({"--model", "--gpu", "--gpu-mode", "--gpu-share"})
-PASS_VALUE = frozenset({"--native", "--mtp", "--draft", "--draft-model", "--draft-vocab", "--max-context", "--spec",
-                        "--lookup", "--lookup-ngram", "--lookup-draft-tokens", "--draft-min-joint-p",
-                        "--conversation-cache-mib", "--conversation-cache-slots",
-                        "--conversation-cache-disk-mib", "--conversation-cache-dir",
-                        "--conversation-cache-min-tokens", "--conversation-cache-disk-min-tokens",
-                        "--conversation-cache-eviction", "--prompt-cache", "--prompt-cache-every",
-                        "--prompt-cache-root", "--checkpoint-pool-mib", "--batch", "--grammar"})
+ENGINE = os.environ.get("BASALT_TP2_BIN") or str(ROOT / "bin" / "basalt-tp2")
+
+# The same adapter mounts both binaries. Advertise only arguments the selected parser takes.
+DROP_VALUE = ("--model", "--gpu", "--gpu-mode", "--gpu-share")
+PASS_VALUE = ("--native", "--mtp", "--draft", "--draft-model", "--draft-vocab", "--max-context", "--spec",
+              "--lookup", "--conversation-cache-mib", "--batch")
+if Path(ENGINE).resolve().stem.startswith("basalt-tp2-museglimmer"):
+    PASS_VALUE += ("--lookup-ngram", "--lookup-draft-tokens", "--draft-min-joint-p", "--conversation-cache-slots",
+                   "--conversation-cache-disk-mib", "--conversation-cache-dir", "--conversation-cache-min-tokens",
+                   "--conversation-cache-disk-min-tokens", "--conversation-cache-eviction", "--prompt-cache",
+                   "--prompt-cache-every", "--prompt-cache-root", "--checkpoint-pool-mib")
+if GRAMMAR_ENABLED:
+    PASS_VALUE += ("--grammar",)
+FLAGS = PASS_VALUE + DROP_VALUE + ("--max-running", "--vision-external")
 
 
 def gpu_plan(args: list[str]) -> dict:
@@ -68,8 +65,7 @@ def main() -> int:
         print("tp2_engine: --serve expected", file=sys.stderr)
         return 2
 
-    engine = os.environ.get("BASALT_TP2_BIN") or str(ROOT / "bin" / "basalt-tp2")
-    out = [engine, "--serve"]
+    out = [ENGINE, "--serve"]
     i = 0
     while i < len(args):
         arg = args[i]
@@ -103,9 +99,9 @@ def main() -> int:
         print(f"tp2_engine: unexpected argument {arg}", file=sys.stderr)
         return 2
     try:
-        os.execv(engine, out)
+        os.execv(ENGINE, out)
     except OSError as e:
-        print(f"tp2_engine: cannot start {engine}: {e}", file=sys.stderr)
+        print(f"tp2_engine: cannot start {ENGINE}: {e}", file=sys.stderr)
         return 2
 
 

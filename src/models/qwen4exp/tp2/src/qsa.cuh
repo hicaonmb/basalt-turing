@@ -824,7 +824,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
     }
     const int w_j_v1 = max(w_j_v0, w_j_v0 + ((w_j1 - w_j_v0) & ~7));
     // 16 KiB histogram + 32 x 240 candidate entries fit the 48 KiB per-block shared limit
-    __shared__ unsigned hist[4096];
+    __shared__ unsigned hist[4096], low_hist[32];
     __shared__ unsigned prefix_s, want_s;
     __shared__ unsigned selbuf[QSA_SEL_THREADS / 32][QSA_SEL_CAP];
     unsigned prefix = 0, mask = 0, want = QSA_TOP;   // find the want-th largest among keys matching prefix on mask
@@ -876,7 +876,8 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
     // that bin (the top 12 bits above it, or in it) in this warp's buffer.  A key that overflows the buffer makes
     // that warp fall back to the old full-row count/emit below; the counts of the histogram still finish.
     if (want != 0) {
-        if (tid < 32) hist[tid] = 0;
+        // Other warps may still be reading the threshold bin for pack_ok.
+        if (tid < 32) low_hist[tid] = 0;
         __syncthreads();
         auto pass2_scalar = [&](int a, int b) {
             for (int j0 = a; j0 < b; j0 += 32) {
@@ -885,7 +886,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
                 const unsigned k = valid ? (unsigned) key[j] : 0u;
                 const bool in = valid && ((k & 0xfff0u) == prefix);
                 const unsigned bin = in ? (k & 15u) : 0u;
-                qsa_hist_add(hist, bin, in, lane);
+                qsa_hist_add(low_hist, bin, in, lane);
                 if (!bovf) {
                     const bool broad = valid && ((k & 0xfff0u) >= prefix);
                     int scan = (int) broad;
@@ -925,7 +926,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
                     const unsigned k = v[e];
                     const bool in = valid && ((k & 0xfff0u) == prefix);
                     const unsigned bin = in ? (k & 15u) : 0u;
-                    qsa_hist_add(hist, bin, in, lane);
+                    qsa_hist_add(low_hist, bin, in, lane);
                     if (!bovf && valid && ((k & 0xfff0u) >= prefix)) {
                         bm |= 1u << e;
                         ++bn;
@@ -958,7 +959,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
         }
         pass2_scalar(w_j_v1, w_j1);
         __syncthreads();
-        qsa_find_bin<32, 0>(hist, prefix, want, &prefix_s, &want_s);
+        qsa_find_bin<32, 0>(low_hist, prefix, want, &prefix_s, &want_s);
         __syncthreads();
         prefix = prefix_s;
         want = want_s;
@@ -1083,13 +1084,8 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
         w_own += __shfl_xor_sync(0xffffffffu, w_own, o);
         w_p += __shfl_xor_sync(0xffffffffu, w_p, o);
     }
-    __shared__ int s_gt[n_warps], s_eq[n_warps], s_neq[n_warps], s_wown[n_warps], s_wp[n_warps];
-    if (lane == 0) {
-        s_eq[warp] = n_eq;
-        s_neq[warp] = n_eq;
-        s_wown[warp] = w_own;
-        s_wp[warp] = w_p;
-    }
+    __shared__ int s_eq[n_warps], s_own[n_warps], s_peer[n_warps];
+    if (lane == 0) s_eq[warp] = n_eq;
     __syncthreads();
     if (warp == 0) {
         int ve = s_eq[lane];
@@ -1104,7 +1100,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
     // which blocks of the warp chunk are taken (ties: the first `want` by index), then how many this card owns (and peer)
     const int w_eq_start = warp > 0 ? s_eq[warp - 1] : 0;
     int own = 0, p_own = 0;
-    const bool need_eq = (want > 0 && s_neq[warp] > 0 && w_eq_start < (int) want);
+    const bool need_eq = (want > 0 && n_eq > 0 && w_eq_start < (int) want);
     if (need_eq) {
         int eq_acc = w_eq_start;
         if (!ovf) {
@@ -1150,23 +1146,24 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
         p_own += __shfl_xor_sync(0xffffffffu, p_own, o);
     }
     if (lane == 0) {
-        s_gt[warp] = s_wown[warp] + own;
-        s_eq[warp] = s_wp[warp] + p_own;
+        // The next warp may still be reading this warp's tie count.
+        s_own[warp] = w_own + own;
+        s_peer[warp] = w_p + p_own;
     }
     __syncthreads();
     if (warp == 0) {
-        int vo = s_gt[lane], vp = s_eq[lane];
+        int vo = s_own[lane], vp = s_peer[lane];
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
             const int ao = __shfl_up_sync(0xffffffffu, vo, o), ap = __shfl_up_sync(0xffffffffu, vp, o);
             if (lane >= o) { vo += ao; vp += ap; }
         }
-        s_gt[lane] = vo;
-        s_eq[lane] = vp;
+        s_own[lane] = vo;
+        s_peer[lane] = vp;
     }
     __syncthreads();
-    int out = warp > 0 ? s_gt[warp - 1] : 0;   // owned selected blocks before this warp's chunk
-    int p_out = warp > 0 ? s_eq[warp - 1] : 0;
+    int out = warp > 0 ? s_own[warp - 1] : 0;   // owned selected blocks before this warp's chunk
+    int p_out = warp > 0 ? s_peer[warp - 1] : 0;
     int* row = cells + (size_t) t * QSA_MAXSEL;
     int* prow = peer_cells ? peer_cells + (size_t) t * QSA_MAXSEL : nullptr;
     if (!ovf) {

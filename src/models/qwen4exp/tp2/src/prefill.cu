@@ -1068,6 +1068,22 @@ void Engine::prefill_alloc() {
             p->shh = a.take<__half>((size_t) pf_c_ * ffs);
             p->h16 = a.take<uint16_t>((size_t) pf_c_ * TOPK * ffs);
         };
+        p->attn_dec = env_flag("FNX_PF_ATTN_DEC");
+#if !FNX_HOSTRING && !FNX_HIP
+        if (NCARD == 2 && pf_peer_ && !p->attn_dec && env_int("FNX_PF_QSA_SPLIT", 1) != 0) {
+            const int half = ((pf_c_ + 1) / 2) + MAXT;
+            p->qsa_pbuf = palloc<int>((size_t) half * qsa_maxsel());
+            p->qsa_pnbuf = palloc<int>(half);
+            p->qsa_flag = ppalloc<unsigned>(1);
+        }
+#endif
+        if (const char* qr = std::getenv("FNX_PF_QSA_ROWS")) {
+            char* end = nullptr;
+            const long v = std::strtol(qr, &end, 10);
+            if (end == qr || *end || v < MAXT || v % MAXT)
+                throw std::runtime_error("FNX_PF_QSA_ROWS: a positive multiple of " + std::to_string(MAXT) + ", not '" + qr + "'");
+            p->qsa_pf_rows = (int) v;
+        }
         auto attn_set = [&](Arena& a) {
             p->qg = a.take<float>((size_t) pf_c_ * NQH * 2 * HD);
             p->k = a.take<float>((size_t) pf_c_ * NKVH * HD);
@@ -1077,21 +1093,6 @@ void Engine::prefill_alloc() {
             p->qidx = a.take<float>((size_t) pf_c_ * 512);
             p->cells = a.take<int>((size_t) pf_c_ * qsa_maxsel());
             p->ncells = a.take<int>(pf_c_);
-#if !FNX_HOSTRING && !FNX_HIP
-            if (NCARD == 2 && pf_peer_ && !p->attn_dec && env_int("FNX_PF_QSA_SPLIT", 1) != 0) {
-                const int half = ((pf_c_ + 1) / 2) + MAXT;
-                p->qsa_pbuf = palloc<int>((size_t) half * qsa_maxsel());
-                p->qsa_pnbuf = palloc<int>(half);
-                p->qsa_flag = ppalloc<unsigned>(1);
-            }
-#endif
-            if (const char* qr = std::getenv("FNX_PF_QSA_ROWS")) {
-                char* end = nullptr;
-                const long v = std::strtol(qr, &end, 10);
-                if (end == qr || *end || v < MAXT || v % MAXT)
-                    throw std::runtime_error("FNX_PF_QSA_ROWS: a positive multiple of " + std::to_string(MAXT) + ", not '" + qr + "'");
-                p->qsa_pf_rows = (int) v;
-            }
             p->scores = a.take<uint16_t>((size_t) std::max(attn_rows(), p->qsa_pf_rows) * (max_ctx_ / 4));
             p->apart[0] = a.take<float>(NCARD * attn_prompt_block_floats(pf_c_));
         };
@@ -1217,7 +1218,6 @@ void Engine::prefill_alloc() {
             p->rc_comm = static_cast<RcclState*>(rccl_.get())->comm[(size_t) c];
         }
 #endif
-        p->attn_dec = env_flag("FNX_PF_ATTN_DEC");
         // local attention partials never overlap across consecutive chunks (finish_att drains chunk j before chunk j+1 runs)
         p->apart[1] = p->apart[0];
         for (int s = 0; s < 2; ++s) {

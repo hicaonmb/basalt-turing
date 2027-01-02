@@ -210,15 +210,20 @@ if(BASALT_TP2)
   target_include_directories(tp2_grammar PUBLIC ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/program/grammar)
   set_target_properties(tp2_grammar PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   add_executable(basalt-tp2 ${_tp2_engine} ${_tp2_parts})
-  target_include_directories(basalt-tp2 PRIVATE ${_tp2}/src ${_tp2}/tools ${_tp2} ${CMAKE_SOURCE_DIR}/include ${CUDAToolkit_INCLUDE_DIRS})
-  target_compile_definitions(basalt-tp2 PRIVATE FNX_NCARD=2 FNX_ARCH=75 FNX_27B=0 FNX_Q4LITE=1 FNX_HOSTRING=0
-                             FNX_PF_JOB=64 FNX_DF2=1 FNX_DIR="${_tp2}")
-  target_compile_options(basalt-tp2 PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
-    $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>)
-  set_target_properties(basalt-tp2 PROPERTIES CUDA_ARCHITECTURES "75-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-                        CXX_STANDARD 17)
+  add_executable(tp2_qsa_parity EXCLUDE_FROM_ALL tests/models/qwen4exp/kernels/tp2_qsa_parity.cu
+                 ${CMAKE_CURRENT_BINARY_DIR}/tp2_kernels_p0.cu ${CMAKE_CURRENT_BINARY_DIR}/tp2_kernels_p5.cu)
+  target_link_libraries(tp2_qsa_parity PRIVATE CUDA::cudart)
+  foreach(_target basalt-tp2 tp2_qsa_parity)
+    target_include_directories(${_target} PRIVATE ${_tp2}/src ${_tp2}/tools ${_tp2} ${CMAKE_SOURCE_DIR}/include ${CUDAToolkit_INCLUDE_DIRS})
+    target_compile_definitions(${_target} PRIVATE FNX_NCARD=2 FNX_ARCH=75 FNX_27B=0 FNX_Q4LITE=1 FNX_HOSTRING=0
+                               FNX_PF_JOB=64 FNX_DF2=1 FNX_DIR="${_tp2}")
+    target_compile_options(${_target} PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
+      $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>)
+    set_target_properties(${_target} PROPERTIES CUDA_ARCHITECTURES "75-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+                          CXX_STANDARD 17)
+  endforeach()
   target_link_libraries(basalt-tp2 PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver CUDA::cudart Threads::Threads tp2_grammar)
   basalt_ship_to_bin(basalt-tp2)
 endif()

@@ -11,6 +11,8 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <system_error>
 #include <cstring>
 #include <algorithm>
 #include <deque>
@@ -105,6 +107,34 @@ void read_embeddings(const std::string& path, int embd, std::vector<float>& rows
     }
     std::fclose(f);
 }
+
+void embeddings_fingerprints(const std::vector<float>& rows, const std::vector<EmbRec>& recs, int embd,
+                             std::vector<uint64_t>& out) {
+    out.assign(recs.size(), 0);
+    for (size_t r = 0; r < recs.size(); ++r) {
+        uint64_t h = 1469598103934665603ull;
+        h ^= (uint64_t) recs[r].n;
+        h *= 1099511628211ull;
+        h ^= (uint64_t) recs[r].nx;
+        h *= 1099511628211ull;
+        h ^= (uint64_t) recs[r].ny;
+        h *= 1099511628211ull;
+        h = hash_words(rows.data() + recs[r].off * (size_t) embd,
+                       (size_t) recs[r].n * (size_t) embd * sizeof(float), h);
+        out[r] = h ? h : 1;
+    }
+}
+
+struct EmbFileCache {
+    bool valid = false;
+    std::string path;
+    int embd = 0;
+    uintmax_t size = 0;
+    std::filesystem::file_time_type mtime{};
+    std::vector<float> rows;
+    std::vector<EmbRec> recs;
+    std::vector<uint64_t> rec_hash;
+};
 
 void append_json_contents(std::string& out, const std::string& s) {
     static const char hex[] = "0123456789abcdef";
@@ -360,6 +390,7 @@ int main(int argc, char** argv) {
         std::printf("READY %d stop\n", eng->context());
         std::fflush(stdout);
         std::vector<float> work;
+        EmbFileCache emb_cache;
         while (true) {
             std::string line;
             {
@@ -445,30 +476,32 @@ int main(int argc, char** argv) {
                 if (ids_word.empty()) throw std::runtime_error(cmd + ": no token ids");
                 std::vector<uint32_t> ids = parse_ids(ids_word);
                 if (ids.empty()) throw std::runtime_error(cmd + ": empty prompt");
-                std::vector<float> img_emb;
-                std::vector<EmbRec> recs;
+                static const std::vector<float> no_emb;
                 std::vector<int> img_row_of_pos(ids.size(), -1);
                 std::vector<uint64_t> img_fp(ids.size(), 0);
                 if (is_geni) {
                     if (emb_path.empty()) throw std::runtime_error("GENI: no embeddings file");
                     const int embd = eng->embd();
-                    read_embeddings(emb_path, embd, img_emb, recs);
+                    std::error_code ec;
+                    const uintmax_t fsz = std::filesystem::file_size(emb_path, ec);
+                    const auto fmt = std::filesystem::last_write_time(emb_path, ec);
+                    const bool same = !ec && emb_cache.valid && emb_cache.path == emb_path && emb_cache.embd == embd &&
+                                      emb_cache.size == fsz && emb_cache.mtime == fmt;
+                    if (!same) {
+                        EmbFileCache fresh;
+                        fresh.path = emb_path;
+                        fresh.embd = embd;
+                        fresh.size = fsz;
+                        fresh.mtime = fmt;
+                        read_embeddings(emb_path, embd, fresh.rows, fresh.recs);
+                        embeddings_fingerprints(fresh.rows, fresh.recs, embd, fresh.rec_hash);
+                        fresh.valid = true;
+                        emb_cache = std::move(fresh);
+                    }
+                    const auto& recs = emb_cache.recs;
                     // Per-picture content fingerprint: the prefix cache matches pictures by what they are, since
                     // every picture's token ids are the same pad id and a new picture at the same place must not
                     // inherit the old one's K/V.
-                    std::vector<uint64_t> rec_hash(recs.size(), 0);
-                    for (size_t r = 0; r < recs.size(); ++r) {
-                        uint64_t h = 1469598103934665603ull;
-                        h ^= (uint64_t) recs[r].n;
-                        h *= 1099511628211ull;
-                        h ^= (uint64_t) recs[r].nx;
-                        h *= 1099511628211ull;
-                        h ^= (uint64_t) recs[r].ny;
-                        h *= 1099511628211ull;
-                        h = hash_words(img_emb.data() + recs[r].off * (size_t) embd,
-                                       (size_t) recs[r].n * (size_t) embd * sizeof(float), h);
-                        rec_hash[r] = h ? h : 1;
-                    }
                     size_t ri = 0;
                     for (size_t i = 0; i < ids.size();) {
                         if ((int) ids[i] != eng->pad_token()) { ++i; continue; }
@@ -479,7 +512,7 @@ int main(int argc, char** argv) {
                         if ((size_t) recs[ri].n != run) throw std::runtime_error("GENI: image token count mismatch");
                         for (size_t k = 0; k < run; ++k) {
                             img_row_of_pos[i + k] = (int) (recs[ri].off + k);
-                            img_fp[i + k] = rec_hash[ri];
+                            img_fp[i + k] = emb_cache.rec_hash[ri];
                         }
                         ++ri;
                         i = j;
@@ -542,7 +575,7 @@ int main(int argc, char** argv) {
                     std::printf("RESUME %lld %zu %d\n", reused, ids.size(), max_new);
                     std::fflush(stdout);
                 };
-                GenOut o = eng->generate(ids, img_row_of_pos, img_emb, max_new, samp, [&](uint32_t tok) {
+                GenOut o = eng->generate(ids, img_row_of_pos, is_geni ? emb_cache.rows : no_emb, max_new, samp, [&](uint32_t tok) {
                     if (trace_gen) {
                         std::fprintf(stderr, "GEN tok %u\n", tok);
                         std::fflush(stderr);

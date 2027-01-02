@@ -253,7 +253,7 @@ class ServiceRaw:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
         finally:
-            if emb:
+            if emb and not getattr(emb, "keep_file", False):
                 Path(emb).unlink(missing_ok=True)
         if stops is not None and stops.hit is None and stops.held:
             yield "piece", stops.flush()                # the held tail was not a stop string

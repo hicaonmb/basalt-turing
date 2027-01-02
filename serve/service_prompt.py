@@ -302,7 +302,7 @@ class ServicePrompt:
         """Remove the file of rows this thread's request was given for its images, if it is still there. A run removes it
         at its end; a request whose client left before the run began (a stream's first event) ends here."""
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
-        if path:
+        if path and not getattr(path, "keep_file", False):
             _unlink_quietly(Path(path))
 
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
@@ -664,7 +664,11 @@ class ServicePrompt:
                         self.ensure_loaded()
                     started = time.monotonic()
                     if not videos:
-                        self.embeddings.path, results = self.vision.encode(datas)
+                        engine_name = (getattr(getattr(self, "engine", None), "info", {}) or {}).get("engine")
+                        if engine_name in ("glimmer-tp2", "sfnx") and hasattr(self.vision, "encode_sve"):
+                            self.embeddings.path, results = self.vision.encode_sve(datas)
+                        else:
+                            self.embeddings.path, results = self.vision.encode(datas)
                     else:
                         jobs = [(item["type"], data, None if item["type"] == "image" else
                                  {"max_tokens": self.video_max_tokens, **{k: item[k] for k in VIDEO_SAMPLING if k in item}})

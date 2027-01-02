@@ -15,7 +15,7 @@ from unittest import mock
 from serve.api.responses import input_messages
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
-from serve.engine.vision import VideoRows, video_rows
+from serve.engine.vision import ServedEmbeddings, VideoRows, video_rows
 from serve.frontend import ChatTemplate, anthropic_to_messages, media_of, openai_to_messages
 from serve.models.deepseek41 import DeepSeek41
 from serve.models.qwen4 import Qwen4
@@ -109,6 +109,20 @@ class Shapes(unittest.TestCase):
 
 
 class Prompt(unittest.TestCase):
+    def test_served_embeddings_survive_drop(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, svc = service(FakeVision(d))
+            cached = Path(d) / "cached.sve"
+            cached.write_bytes(b"rows")
+            svc.embeddings.path = ServedEmbeddings(cached)
+            svc.drop_embeddings()
+            self.assertTrue(cached.is_file())
+            plain = Path(d) / "plain.sve"
+            plain.write_bytes(b"rows")
+            svc.embeddings.path = plain
+            svc.drop_embeddings()
+            self.assertFalse(plain.exists())
+
     def test_each_video_becomes_its_groups_text(self):
         # the whole <|vision_start|><|video_pad|><|vision_end|> becomes, per group, "<t seconds>" and its own pad run
         with tempfile.TemporaryDirectory() as d:

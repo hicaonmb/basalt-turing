@@ -161,6 +161,21 @@ def _vision_dir(exe=None) -> Path:
     return Path(tempfile.mkdtemp(prefix="basalt-vision-"))
 
 
+class ServedEmbeddings(os.PathLike):
+    """An SVE1 embeddings file the Vision caches by its image set; drop_embeddings leaves it in place."""
+
+    keep_file = True
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def __fspath__(self):
+        return os.fspath(self.path)
+
+    def __str__(self):
+        return str(self.path)
+
+
 class Vision:
     """The resident `basalt-vision` encoder: `ENC <image> <out>` and `ENCV <video> <out>` lines in, embeddings out,
     cached by content hash."""
@@ -193,6 +208,7 @@ class Vision:
         self._hash_local = threading.local()
         self._uri_cache = DataUriHashCache()
         self.seen = ReadMedia()
+        self._sve_cache: dict[str, Path] = {}
         if start:
             try:
                 self._start()
@@ -425,6 +441,62 @@ class Vision:
         try:
             media = self._gather(jobs, pins)
             return self._combine(jobs, media), [m.rows for m in media]
+        finally:
+            self._unpin(pins)
+
+    def encode_sve(self, images: list[bytes]) -> tuple[ServedEmbeddings, list[int]]:
+        """Images as one plain SVE1 file, cached by the ordered image set. A text turn that resends the same
+        pictures reuses the file (and the engine reuses its parsed embeddings), instead of reading and writing
+        every picture's rows again."""
+        jobs = [("image", data, None) for data in images]
+        pins: list[str] = []
+        try:
+            media = self._gather(jobs, pins)
+            h = hashlib.sha256()
+            for m in media:
+                h.update(f"{m.key}:{m.rows}:{m.name};".encode())
+            key = h.hexdigest()[:32]
+            with self.lock:
+                cached = self._sve_cache.get(key)
+            if cached is not None and cached.is_file():
+                self.seen.note([m._replace(blob=None) for m in media])
+                return ServedEmbeddings(cached), [m.rows for m in media]
+
+            blobs = []
+            missing = False
+            for m in media:
+                b = m.blob if m.blob is not None else self._read_verified(m.key)
+                if b is None:
+                    missing = True
+                    break
+                blobs.append(b)
+            if missing:
+                self._unpin(pins)
+                pins = []
+                media = self._gather(jobs, pins, set(range(len(jobs))))
+                blobs = [m.blob if m.blob is not None else self._read_verified(m.key) for m in media]
+                if any(b is None for b in blobs):
+                    raise ValueError("an image's cached embedding is unavailable")
+
+            path = self._ensure_workdir() / f"sve-{key}.sve"
+            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                with open(tmp, "wb") as f:
+                    for b in blobs:
+                        f.write(b)
+                os.replace(tmp, path)
+            except BaseException:
+                _unlink_quietly(tmp)
+                raise
+            with self.lock:
+                self._sve_cache[key] = path
+                while len(self._sve_cache) > 4:
+                    old_key = next(iter(self._sve_cache))
+                    old = self._sve_cache.pop(old_key)
+                    if old != path:
+                        _unlink_quietly(old)
+            self.seen.note([m._replace(blob=None) for m in media])
+            return ServedEmbeddings(path), [m.rows for m in media]
         finally:
             self._unpin(pins)
 
@@ -742,6 +814,7 @@ class EngineVision(Vision):
         self._hash_local = threading.local()
         self._uri_cache = DataUriHashCache()
         self.seen = ReadMedia()
+        self._sve_cache: dict[str, Path] = {}
 
     def attach(self, engine) -> None:
         with self.lock:

@@ -57,6 +57,7 @@ def sidecar():
     v = Vision.__new__(Vision)
     v._init_workdir("basalt-vision")
     v.lock, v.cache, v.cache_bytes, v.pinned, v.videos, v.seen = threading.Lock(), {}, 0, {}, {}, ReadMedia()
+    v._sve_cache = {}
 
     def enc(img, out):
         out.write_bytes(SVE)
@@ -115,6 +116,31 @@ class BothPaths(unittest.TestCase):
                     yield v
                 finally:
                     shutil.rmtree(v.dir, ignore_errors=True)
+
+
+class SveCache(BothPaths):
+    def test_same_ordered_images_reuse_one_sve_file(self):
+        for v in self.each_path():
+            first, rows1 = v.encode_sve(blobs(["first", "second"]))
+            second, rows2 = v.encode_sve(blobs(["first", "second"]))
+            self.assertIsInstance(first, vision.ServedEmbeddings)
+            self.assertEqual(first.keep_file, True)
+            self.assertEqual(Path(first), Path(second))
+            self.assertEqual(Path(first).read_bytes(), SVE + SVE)
+            self.assertEqual(rows1, [7, 7])
+            self.assertEqual(rows2, [7, 7])
+            other, _ = v.encode_sve(blobs(["second", "first"]))
+            self.assertNotEqual(Path(other), Path(first))
+
+    def test_sve_cache_keeps_a_bounded_number_of_files(self):
+        for v in self.each_path():
+            paths = []
+            for i in range(6):
+                sve, _ = v.encode_sve(blobs([f"image {i}"]))
+                paths.append(Path(sve))
+            self.assertEqual(len(list(v.dir.glob("sve-*.sve"))), 4)
+            self.assertTrue(paths[-1].is_file())
+            self.assertFalse(paths[0].exists())
 
 
 class VisionCache(BothPaths):

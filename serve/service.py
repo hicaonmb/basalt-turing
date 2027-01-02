@@ -804,7 +804,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         raw_ids=raw_ids if DEBUG else None)
                     self.monitor.note_timings(timings)
         finally:
-            if emb:
+            if emb and not getattr(emb, "keep_file", False):
                 Path(emb).unlink(missing_ok=True)
         yield from rejected
         in_call = not parser_done and parser.state == "call"

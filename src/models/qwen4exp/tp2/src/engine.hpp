@@ -155,6 +155,10 @@ public:
     std::vector<unsigned> route_counts() const;
     // FNX_PREFETCH_PROBE: distinct experts picked, guessed by the layer before's router, both, and layer-windows
     std::vector<unsigned long long> probe_counts() const;
+    // with FNX_CONSOLE=1: card 0's expert-cache plan counts [lookups, hits, misses] (false when the counters are off)
+    bool ec_stats(unsigned long long out[3]) const;
+    // panel facts for the console resident fallback: card 0's expert-cache slot capacity and the routed (layer, expert) pair total
+    void console_facts(long long& slots, long long& total) const;
     // with FNX_ROUTE_TRACE=M: decode's picks in order, layer << 16 | expert (a window's layers run 0 .. NL - 1)
     std::vector<unsigned> route_trace(size_t from = 0) const;   // the picks from index `from` on
     void use_lane(int i);
@@ -350,10 +354,11 @@ private:
     void embed_token(int tok, int cell, float* out) const;   // one token's embedding (N); an image cell's row
     std::vector<int> graph_key(const std::vector<int>& lanes) const;   // a window graph's: the lanes, their tables, cache_live()
     // the expert cache can miss: experts in RAM, or an arena lending (with nothing lent every expert is in a slot and
-    // the windows skip the plan and copy)
+    // the windows skip the plan and copy). FNX_CONSOLE's counters are the exception: with stat on the plan runs anyway
+    // (its early-return path counts every job as a hit), so the fully-resident case still reports figures
     bool cache_live() const {
         const ExpertCache& ec = m_.cards[0].ec;
-        return ec.n_slots && (!arena_cap_ || !ec.arena_full || arena_w_ > arena_base_);
+        return ec.n_slots && (ec.stat || !arena_cap_ || !ec.arena_full || arena_w_ > arena_base_);
     }
     void dump_dev(const std::string& name, int layer, const float* p, int T, int n);
     // FNX_PRECAP: the batched window graphs of T rows are kept by their layout (up to FNX_PRECAP_GRAPHS in all, least recently used out)

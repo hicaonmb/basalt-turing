@@ -19,9 +19,18 @@ cmake --build --preset release --target basalt-tp2 basalt-vision-tp2
 ```
 
 This produces `bin/basalt-tp2` and the image encoder sidecar `bin/basalt-vision-tp2` (the F16 `sm_75` build; the
-Blackwell `bin/basalt-vision` is the same encoder in BF16).  The build needs the CUDA 13 toolkit (the same one Basalt
-builds with); CUDA 13.2 compiles the `sm_75` kernels.  `BASALT_PYTHON_ENV=OFF` may be added when only the engine is
-wanted.
+Blackwell `bin/basalt-vision` is the same encoder in BF16).  Both targets are `sm_75` only and build with CUDA 12.8 or
+newer (checked with 12.8.93), so a `-DBASALT_TP2=ON` configure takes 12.8 while the Blackwell programs of the same
+build folder keep the CUDA 13 toolkit of the release archives.  `BASALT_PYTHON_ENV=OFF` may be added when only the
+engine is wanted.
+
+The preset needs CMake 3.30 or newer and Ninja.  A machine whose system CMake or Ninja is older gets both from a Python
+environment, activated before the two commands; it also carries the `numpy` the conversion tools below need:
+
+```sh
+python3 -m venv .buildenv && .buildenv/bin/pip install cmake ninja numpy
+source .buildenv/bin/activate
+```
 
 ## Prerequisites
 
@@ -30,7 +39,9 @@ wanted.
 - `iommu=pt` in the kernel command line when using the P2P rings, so both cards' IOMMU groups are `identity`; the engine
   checks this and refuses a translated group.  `lspci` / `nvidia-smi topo -m` should show the cards connected over
   NVLink (`NV2`).
-- On PCIe cards, `Resizable BAR` at full card size (the rings store into the peer's BAR1; the engine checks it).
+- On PCIe cards, `Resizable BAR` at full card size (the rings store into the peer's BAR1; the engine checks it).  A card
+  whose VBIOS offers no size that large (a 2080 Ti usually tops out at 256 MB) starts with `FNX_SKIP_BAR1_CHECK=1`,
+  which skips the check when the cards are joined over NVLink; the example launcher defaults it to `1`.
 - A model converted for the split engine, from the Unsloth `Qwen4-35B-A3B` GGUF set:
   - trunk + PLE: `split-native-iq4nl-q8ple.gguf` (built by `tools/convert/qwen4_split_native.py`);
   - MTP: `mtp-bf16/rt-lr288-v2/` (built by `tools/convert/qwen4_mtp_lr288.py`);
@@ -71,6 +82,18 @@ bin/basalt-tp2 --serve \
 The process prints `INFO ...` and then `READY <ctx> stop`, and accepts the sFNX protocol on stdin:
 `GEN <max_new> [key=value ...] <ids>`, `BGEN <slot> ...`, `STOP`, `BSTOP <slot>`, `BYIELD <slot>`, `QUIT`.
 On start it prints `NVLink/CUDA P2P enabled between 2 cards ...` when the P2P rings are active.
+
+Basalt's own server puts the OpenAI and Anthropic APIs in front of this engine through
+`basalt_qwen4-tp2-nvlink-example.sh`, which needs three more things: the server's Python environment (`uv sync --locked
+--inexact` at the top of the tree), a tokenizer directory (`python3 tools/tokenizer.py --gguf <shard 1> --out $BASE`
+writes `$BASE/tokenizer/`), and the expert profile it names (`cp
+src/models/qwen4exp/tp2/data/expert-routes-q4lite.bin $BASE/expert-profile-q4lite-uniform-raw.bin`, or
+`EXPERT_PROFILE=`). `DRAFT_MODEL=` points at a pack outside `$BASE`, and `PORT=` sets the API port (default 8095):
+
+```sh
+BASE=/path/to/Qwen4-35B-A3B DRAFT_MODEL=$BASE/MTP/dflash-Qwen4-35B-A3B-Q8_0.pack PORT=8008 \
+  PY=$PWD/.venv/bin/python ./basalt_qwen4-tp2-nvlink-example.sh start    # or status | log | stop | restart
+```
 
 Useful environment variables (the same names as the split engine): `FNX_EXPERT_RAM_GIB` (GiB of routed experts kept in
 RAM; `off` keeps every expert on the cards), `FNX_EXPERT_PROFILE` (expert route tallies in the

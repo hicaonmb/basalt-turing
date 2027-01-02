@@ -10,7 +10,7 @@
 18 src/models/qwen4exp/tp2/src/engine_common.cu
 2 src/models/qwen4exp/tp2/src/gguf.cpp
 2 src/models/qwen4exp/tp2/src/kernels.cu
-10 src/models/qwen4exp/tp2/src/model.cpp
+11 src/models/qwen4exp/tp2/src/model.cpp
 17 src/models/qwen4exp/tp2/src/prefill.cu
 5 src/models/qwen4exp/tp2/src/session.cpp
 25 src/models/qwen4exp/tp2/tools/sfnx.cpp

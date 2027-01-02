@@ -11,7 +11,8 @@ What it does:
   2. Splits merged tensors (attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject) using qwen4_split_gguf.
   3. Zero-pads all hyper-connection down/up matrices from 256 to LR=288 and stores them as Q8_0.
   4. Ensures dense projections (attn_*, ssm_*, *_shexp, ple_key/value, output.weight, token_embd.weight) are Q8_0
-     (leaving indexer.q_proj/k_proj as BF16 and norms/biases/routers as F32).
+     (leaving indexer.q_proj/k_proj as BF16) and the tensors the engine reads as floats (the routers, ple_conv1d,
+     ssm_alpha/beta and hc_*_inject) as F32.
   5. Requantizes blk.*.ffn_down_exps.weight to Q4_0 (leaving gate_exps / up_exps in their source type, e.g. IQ4_NL).
   6. Appends per_layer_token_embd.weight from --ple-gguf (or shard 2 if --ple-gguf is omitted).
 """
@@ -35,16 +36,25 @@ LR_TARGET = 288
 Q8_SUFFIXES = (
     "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
     "attn_qkv.weight", "attn_gate.weight",
-    "ssm_out.weight", "ssm_alpha.weight", "ssm_beta.weight",
+    "ssm_out.weight",
     "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
-    "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight",
-    "hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight",
+    "hc_attn_down.weight", "hc_attn_up.weight",
+    "hc_ffn_down.weight", "hc_ffn_up.weight",
     "ple_key.weight", "ple_value.weight",
 )
 Q8_EXACT = {
     "token_embd.weight", "output.weight",
     "output_hc_down.weight", "output_hc_up.weight",
 }
+# The tensors the engine reads as floats, by the same suffixes as tensor_convert.hpp's wanted_type(): the routers, the
+# PLE conv and the SSM/HC injections (model.cpp's Up::f32 and f32_rows2). A source that carries one of them in F16 or
+# a quant is converted here, since a file without IQ experts is not converted at load; hc_*_inject.weight is 4 wide a
+# row, narrower than a Q8_0 block, so it can only be F32.
+F32_SUFFIXES = (
+    "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight",
+    "hc_attn_inject.weight", "hc_ffn_inject.weight",
+    "ssm_alpha.weight", "ssm_beta.weight", "ple_conv1d.weight",
+)
 
 
 def dequant_2d(data: np.ndarray, ttype: Q, shape) -> np.ndarray:
@@ -142,6 +152,11 @@ def main() -> int:
         if want_q8:
             mat = dequant_2d(data, ttype, shape)
             w.add_tensor(name, quant_2d(mat, Q.Q8_0), raw_dtype=Q.Q8_0)
+            return
+
+        if name.endswith(F32_SUFFIXES) and ttype != Q.F32:
+            mat = dequant_2d(data, ttype, shape)
+            w.add_tensor(name, np.ascontiguousarray(mat, dtype=np.float32), raw_dtype=Q.F32)
             return
 
         w.add_tensor(name, data, raw_dtype=ttype)

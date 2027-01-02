@@ -806,8 +806,15 @@ struct Server {
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
     std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq](int done, int total) {
-            say("PP " + std::to_string(done) + " " + std::to_string(total));
+        const auto pp_t0 = std::chrono::steady_clock::now();
+        auto pp_base = std::make_shared<std::pair<bool, int>>(std::make_pair(false, 0));
+        return [this, slot, seq, pp_t0, pp_base](int done, int total) {
+            if (!pp_base->first) { pp_base->first = true; pp_base->second = done; }
+            const double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t0).count();
+            const double pp_rate = pp_ms > 0.0 ? 1000.0 * (double) (done - pp_base->second) / pp_ms : 0.0;
+            char ppb[96];
+            std::snprintf(ppb, sizeof ppb, "PP %d %d %.0f %.1f", done, total, pp_ms, pp_rate);
+            say(ppb);
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;

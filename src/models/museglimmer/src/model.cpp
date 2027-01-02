@@ -2869,9 +2869,21 @@ void Engine::cache_prune_entry(CacheEntry& e) {
         for (size_t i = turns.size() - take_turns; i < turns.size(); ++i) keep.push_back(std::move(turns[i]));
         room -= take_turns;
     }
-    const size_t take_strides = std::min<size_t>({room, (size_t) 4, strides.size()});
-    if (take_strides) {
-        for (size_t i = strides.size() - take_strides; i < strides.size(); ++i) keep.push_back(std::move(strides[i]));
+    const size_t take_strides = std::min<size_t>(room, strides.size());
+    if (take_strides >= strides.size()) {
+        for (auto& c : strides) keep.push_back(std::move(c));
+    } else if (take_strides > 1) {
+        // Keep strides spread across the whole conversation, not only at its newest end: an early edit in a
+        // long conversation can then resume from the nearest checkpoint before it.
+        size_t last = size_t(-1);
+        for (size_t i = 0; i < take_strides; ++i) {
+            const size_t idx = i * (strides.size() - 1) / (take_strides - 1);
+            if (idx == last) continue;
+            last = idx;
+            keep.push_back(std::move(strides[idx]));
+        }
+    } else if (take_strides == 1) {
+        keep.push_back(std::move(strides.back()));
     }
     std::sort(keep.begin(), keep.end(), [](const CacheCheckpoint& a, const CacheCheckpoint& b) {
         return a.ids.size() < b.ids.size();
@@ -3091,8 +3103,11 @@ void Engine::cache_prepare(const std::vector<uint32_t>& prompt, const std::vecto
                 CacheEntry* ne = nullptr;
                 if (fork) {
                     ne = cache_new_entry();
-                    for (const auto& c : t->ckpts)
-                        if (c.ids.size() <= pos) ne->ckpts.push_back(c);
+                    for (auto& c : t->ckpts)
+                        if (c.ids.size() <= pos && !c.ids.empty()) ne->ckpts.push_back(std::move(c));
+                    t->ckpts.erase(std::remove_if(t->ckpts.begin(), t->ckpts.end(),
+                                                  [](const CacheCheckpoint& c) { return c.ids.empty(); }),
+                                   t->ckpts.end());
                     cache_prune_entry(*ne);
                 }
                 cache_restore_full((int64_t) pos, t->full);
@@ -3141,7 +3156,11 @@ void Engine::cache_prepare(const std::vector<uint32_t>& prompt, const std::vecto
 
     if (!restored) {
         const bool old_live = cache_len_ > 0;
-        const bool full_cover = old_live && live_match == cache_len_;
+        // A client rendering of the generated tail can differ by a few tokens without starting a new branch. Keep
+        // the live entry in that case instead of parking a full host copy of the conversation every turn.
+        const bool near_cover = old_live && live_reuse > 0 && live_match <= cache_len_ &&
+                                cache_len_ - live_match <= 64;
+        const bool full_cover = old_live && (live_match == cache_len_ || near_cover);
         if (!old_live) {
             if (live_uid_ != 0) {
                 CacheEntry* e = cache_entry(live_uid_);
@@ -3173,8 +3192,11 @@ void Engine::cache_prepare(const std::vector<uint32_t>& prompt, const std::vecto
             CacheEntry* ne = cache_new_entry();
             live_uid_ = ne->uid;
             if (old_parked && old_parked->parked) {
-                for (const auto& c : old_parked->ckpts)
-                    if (c.ids.size() <= live_match) ne->ckpts.push_back(c);
+                for (auto& c : old_parked->ckpts)
+                    if (c.ids.size() <= live_match && !c.ids.empty()) ne->ckpts.push_back(std::move(c));
+                old_parked->ckpts.erase(std::remove_if(old_parked->ckpts.begin(), old_parked->ckpts.end(),
+                                                       [](const CacheCheckpoint& c) { return c.ids.empty(); }),
+                                        old_parked->ckpts.end());
                 cache_prune_entry(*ne);
             }
         } else {
@@ -3314,13 +3336,15 @@ GenOut Engine::generate(const std::vector<uint32_t>& prompt, const std::vector<i
             const int64_t half = every / 2 + every % 2;
             const int64_t last = (int64_t) n - 1;
             const int64_t root_i = root_ok ? (int64_t) root_pos : -1;
-            int count = 0;
-            for (int64_t q = (last - half) / every * every; q > 0 && q >= half && count < 4; q -= every) {
+            const int64_t budget = std::max<int64_t>(1, cache_opt_.prompt_cache - 3);
+            int64_t step = every;
+            const int64_t steps = (last - 1) / step;
+            if (steps > budget) step = std::max<int64_t>(1, (last - 1) / (budget + 1));
+            int64_t count = 0;
+            for (int64_t q = step; q < last && count < budget; q += step) {
                 if (root_i >= 0 && std::llabs(q - root_i) < half) continue;
-                if (q < last) {
-                    raw.push_back({(size_t) q, 2});
-                    ++count;
-                }
+                raw.push_back({(size_t) q, 2});
+                ++count;
             }
         }
         auto rank_kind = [](int k) { return k == 1 ? 0 : (k == 0 ? 1 : 2); };

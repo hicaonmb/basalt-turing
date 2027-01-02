@@ -63,6 +63,8 @@ Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s
             }
     }
     Dist d;
+    d.ids.reserve(keep);
+    d.p.reserve(keep);
     const double inv_t = 1.0 / s.temperature, smx = cand[0].first * inv_t;
     double sum = 0.0;
     for (int i = 0; i < keep; ++i) {
@@ -108,25 +110,65 @@ Engine::Penalties::Row penalty_row(const std::vector<int>& seq, const Sampling& 
 }
 
 bool penalizes(const Sampling& s) {
-    return s.temperature > 0.f && s.pen_last_n > 0 && (s.pen_repeat != 1.f || s.pen_freq != 0.f || s.pen_present != 0.f);
+    return s.pen_last_n > 0 && (s.pen_repeat != 1.f || s.pen_freq != 0.f || s.pen_present != 0.f);
 }
 
 void check_sampling(const Sampling& s) {
     auto bad = [](const std::string& what) { throw std::runtime_error("sampling: " + what); };
     if (!std::isfinite(s.temperature) || s.temperature < 0.f) bad("temperature must be a finite number >= 0");
-    if (s.temperature == 0.f) return;   // greedy: the other values are not used
-    if (!(s.top_p > 0.f && s.top_p <= 1.f)) bad("top_p must be in (0, 1]");
-    if (!(s.min_p >= 0.f && s.min_p <= 1.f)) bad("min_p must be in [0, 1]");
-    if (s.top_k < 0) bad("top_k must be >= 0");
     if (!(std::isfinite(s.pen_repeat) && s.pen_repeat > 0.f)) bad("penalty_repeat must be a finite number > 0");
     if (!std::isfinite(s.pen_freq) || !std::isfinite(s.pen_present)) bad("penalty_freq and penalty_present must be finite");
     if (s.pen_last_n < 0) bad("penalty_last_n must be >= 0");
-    if (penalizes(s) && s.pen_last_n > Engine::PEN_CAP) bad("penalty_last_n above " + std::to_string(Engine::PEN_CAP));
+    if (s.pen_last_n > Engine::PEN_CAP) bad("penalty_last_n above " + std::to_string(Engine::PEN_CAP));
+    if (s.temperature == 0.f) return;
+    if (!(s.top_p > 0.f && s.top_p <= 1.f)) bad("top_p must be in (0, 1]");
+    if (!(s.min_p >= 0.f && s.min_p <= 1.f)) bad("min_p must be in [0, 1]");
+    if (s.top_k < -1) bad("top_k must be >= -1");
 }
 
-int sample_token(const std::vector<std::pair<float, int>>& cand, const Sampling& s, std::mt19937_64& rng) {
+Dist target_dist(Engine& e, int row, const std::vector<std::pair<float, int>>& top, const Sampling& s) {
+    if (s.top_k > 0 && s.top_k <= (int) top.size()) return make_dist(top, s);
+    return make_dist(e.wide_tokens(row, s.top_k), s);
+}
+
+int target_token(Engine& e, int row, const std::vector<std::pair<float, int>>& top, const Sampling& s, std::mt19937_64& rng) {
+    if (s.temperature == 0.f) return top.front().second;
     std::uniform_real_distribution<double> unif(0.0, 1.0);
-    return draw(make_dist(cand, s), unif(rng));
+    return draw(target_dist(e, row, top, s), unif(rng));
+}
+
+int sample_window(Engine& e, int first, int count, const int* rows, int* out,
+                  const std::vector<std::vector<std::pair<float, int>>>& cand, const std::vector<Dist>& qs,
+                  const Sampling& s, std::mt19937_64& rng, Dist first_dist) {
+    std::uniform_real_distribution<double> unif(0.0, 1.0);
+    for (int j = 0; j < count; ++j) {
+        Dist d = j == 0 && !first_dist.ids.empty() ? std::move(first_dist) : target_dist(e, first + j, cand[first + j], s);
+        if (j + 1 < count) {
+            // Accept with min(1, p/q). A fixed draft has all its mass on one token.
+            const int dr = rows[j + 1];
+            const Dist& q = qs[j];
+            const bool fixed = q.ids.empty();
+            if (unif(rng) * (fixed ? 1.0 : q.prob(dr)) < d.prob(dr)) {
+                out[j] = dr;
+                continue;
+            }
+            // Draw from the normalized positive part of p - q, retaining p on a rounding-only rejection.
+            std::vector<double> residual(d.p.size());
+            double rest = 0.0;
+            for (size_t i = 0; i < d.ids.size(); ++i) {
+                const double qi = fixed ? (d.ids[i] == dr ? 1.0 : 0.0) : q.prob(d.ids[i]);
+                residual[i] = std::max(0.0, d.p[i] - qi);
+                rest += residual[i];
+            }
+            if (rest > 1e-12) {
+                for (double& v : residual) v /= rest;
+                d.p.swap(residual);
+            }
+        }
+        out[j] = draw(d, unif(rng));
+        return j + 1;
+    }
+    return count;
 }
 
 const char* finish_name(Finish f) {
@@ -515,7 +557,7 @@ bool grammar_draw(const std::vector<float>& logits, const uint32_t* mask, size_t
     std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
         return a.first > b.first || (a.first == b.first && a.second < b.second);
     });
-    token = sample_token(cand, s, rng);
+    token = draw(make_dist(cand, s), std::uniform_real_distribution<double>()(rng));
     return true;
 }
 
@@ -615,7 +657,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if (grammar_on) {
             if (rows.size() != 1) throw std::runtime_error("grammar: expected one row");
             std::vector<float> logits = e_.last_logits(1);
-            if (sample && penalize) apply_penalties_host(logits, penalty_row(ctx, s));
+            if (penalize) apply_penalties_host(logits, penalty_row(ctx, s));
             auto draw = [&](const uint32_t* mask, size_t words, int32_t& tok) {
                 return grammar_draw(logits, mask, words, s, rng, tok);
             };
@@ -632,12 +674,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 break;
             }
             o[0] = tok;
-        } else if (!sample) {
-            while (n < (int) rows.size() && rows[n] == o[n - 1]) ++n;
         } else {
-            // speculative sampling: draft rows[j + 1], drawn from q_j (a fixed draft: q_j is all on it), stands with
-            // probability min(1, p_j / q_j); else row j's token is drawn from max(0, p_j - q_j) normalized, and the window
-            // ends there. All standing: one more from the last row
             const int T = (int) rows.size();
             Engine::Penalties pen;
             if (penalize) {
@@ -647,31 +684,14 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                     pen.rows.push_back(penalty_row(seq, s));
                 }
             }
-            const auto cand = e_.top_tokens(T, pen);
-            for (n = 0; n < T; ++n) {
-                Dist d = make_dist(cand[n], s);
-                if (n + 1 < T) {
-                    const int dr = rows[n + 1];
-                    const Dist& q = qs[(size_t) n];
-                    const bool fixed = q.ids.empty();
-                    if (unif(rng) * (fixed ? 1.0 : q.prob(dr)) < d.prob(dr)) {
-                        o[n] = dr;
-                        continue;
-                    }
-                    const Dist p0 = d;
-                    double rest = 0.0;
-                    for (size_t i = 0; i < d.ids.size(); ++i) {
-                        const double qi = fixed ? (d.ids[i] == dr ? 1.0 : 0.0) : q.prob(d.ids[i]);
-                        d.p[i] = std::max(0.0, d.p[i] - qi);
-                        rest += d.p[i];
-                    }
-                    // p <= q everywhere means p == q, where a draft is never rejected but by rounding: draw from p
-                    if (rest > 1e-12) for (double& v : d.p) v /= rest;
-                    else d = p0;
-                }
-                o[n] = draw(d, unif(rng));
-                ++n;
-                break;
+            std::vector<std::vector<std::pair<float, int>>> cand;
+            if (sample || penalize) cand = e_.top_tokens(T, pen);
+            if (!sample) {
+                if (penalize)
+                    for (int j = 0; j < T; ++j) o[j] = cand[j].front().second;
+                while (n < T && rows[n] == o[n - 1]) ++n;
+            } else {
+                n = sample_window(e_, 0, T, rows.data(), o.data(), cand, qs, s, rng);
             }
         }
         if (mtp_round) {   // chain position j was reached if every draft before it stood

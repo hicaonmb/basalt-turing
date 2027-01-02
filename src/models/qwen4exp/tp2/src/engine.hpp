@@ -63,6 +63,8 @@ public:
     // after a verify of T rows: each row's TOPK_N highest logits over the whole vocabulary with the row's penalties
     // applied, as (logit, token), logit descending and token ascending on ties. Changes the head's logits in place
     std::vector<std::vector<std::pair<float, int>>> top_tokens(int T, const Penalties& pen);
+    // The already penalized row, sorted across both vocabulary shards. k <= 0 keeps the whole row.
+    std::vector<std::pair<float, int>> wide_tokens(int row, int k);
     // prompt rows through the batched path (prefill.cu, chunks of PF_C): the state a run of windows over them leaves (no
     // logits); the caller puts the prompt's last token through a window for its next token. With the draft layer
     // attached it reads the rows too, each paired with the token after it (`after`: the one after the last row)
@@ -331,6 +333,12 @@ private:
         unsigned* err = nullptr;
         float* par = nullptr;   // per row: repeat, freq, present
     } tk_;
+    struct WideSort {
+        float *logits = nullptr, *values = nullptr, *host_values = nullptr;
+        int *ids = nullptr, *order = nullptr, *host_order = nullptr;
+        void* scratch = nullptr;
+        size_t bytes = 0;
+    } wide_;
     // a window's rows r .. r + k - 1 in its page-locked inputs (h_.R0, and what else the model reads), for positions
     // p0 .. p0 + k - 1 (tok_at: the token at a position); batched: the caller's name when the rows are a batched
     // window's (null for one lane's), which a model refuses rows in by that name. rows_upload: a window's T rows to b

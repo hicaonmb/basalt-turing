@@ -3,6 +3,7 @@
 #include "env.hpp"
 
 #include <cuda_runtime.h>
+#include <cub/device/device_radix_sort.cuh>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -21,6 +22,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 
@@ -802,6 +804,47 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
         });
         r.resize(TOPK_N);
     }
+    return out;
+}
+
+std::vector<std::pair<float, int>> Engine::wide_tokens(int row, int k) {
+    if (row < 0 || row >= MAXT) throw std::runtime_error("wide_tokens: row out of range");
+    const int vocab = m_.cards[NCARD - 1].v1;
+    const int keep = k > 0 ? std::min(k, vocab) : vocab;
+    ck(cudaSetDevice(cb_[0]->dev), "set");
+    const cudaStream_t stream = cb_[0]->st;
+    WideSort& w = wide_;
+    // Stable sort preserves ascending token ids on ties. Allocate only on the first wide request.
+    auto sort = [&] {
+        ck(cub::DeviceRadixSort::SortPairsDescending(w.scratch, w.bytes, w.logits, w.values, w.ids, w.order,
+                                                     vocab, 0, 32, stream), "wide tokens: sort");
+    };
+    if (!w.scratch) {
+        w.logits = dalloc<float>(vocab);
+        w.values = dalloc<float>(vocab);
+        w.ids = dalloc<int>(vocab);
+        w.order = dalloc<int>(vocab);
+        w.host_values = halloc<float>(vocab);
+        w.host_order = halloc<int>(vocab);
+        std::iota(w.host_order, w.host_order + vocab, 0);
+        ck(cudaMemcpyAsync(w.ids, w.host_order, vocab * sizeof(int), cudaMemcpyHostToDevice, stream), "wide tokens: ids");
+        sort();   // query temporary storage
+        w.scratch = dalloc<char>(w.bytes);
+    }
+    // top_tokens has synchronized all shards. Only copy rows reached by speculative verification.
+    for (int c = 0; c < NCARD; ++c) {
+        const CardW& card = m_.cards[c];
+        const int n = card.v1 - card.v0;
+        ck(cudaMemcpyAsync(w.logits + card.v0, cb_[c]->head_logits + (size_t) row * n, n * sizeof(float),
+                           cudaMemcpyDefault, stream), "wide tokens: gather");
+    }
+    sort();
+    ck(cudaMemcpyAsync(w.host_values, w.values, keep * sizeof(float), cudaMemcpyDeviceToHost, stream), "wide tokens: values");
+    ck(cudaMemcpyAsync(w.host_order, w.order, keep * sizeof(int), cudaMemcpyDeviceToHost, stream), "wide tokens: order");
+    ck(cudaStreamSynchronize(stream), "wide tokens: sync");
+    std::vector<std::pair<float, int>> out;
+    out.reserve(keep);
+    for (int j = 0; j < keep; ++j) out.emplace_back(w.host_values[j], w.host_order[j]);
     return out;
 }
 

@@ -25,7 +25,7 @@ namespace fnx {
 struct Sampling {
     float temperature = 0.f;   // 0: greedy
     float top_p = 1.f, min_p = 0.f;
-    int top_k = 0;             // 0: no cut
+    int top_k = 0;             // 0 or -1: no cut
     float pen_repeat = 1.f, pen_freq = 0.f, pen_present = 0.f;
     int pen_last_n = 64;
     std::optional<uint64_t> seed;   // unset: std::random_device (0 is a seed like any other)
@@ -39,10 +39,8 @@ const char* finish_name(Finish f);
 // draws it (top_k, top_p, min_p, temperature)
 Engine::Penalties::Row penalty_row(const std::vector<int>& seq, const Sampling& s);
 bool penalizes(const Sampling& s);
-// throws std::runtime_error naming the first value out of range (the ranges Strata's sampler takes; a greedy request's
-// values other than the temperature are not used and not checked)
+// Greedy requests still apply explicit penalties.
 void check_sampling(const Sampling& s);
-int sample_token(const std::vector<std::pair<float, int>>& cand, const Sampling& s, std::mt19937_64& rng);
 // grammar sampling from a row's full logits: apply a penalty row, then draw under the grammar's allow mask
 void apply_penalties_host(std::vector<float>& logits, const Engine::Penalties::Row& pen);
 bool grammar_draw(const std::vector<float>& logits, const uint32_t* mask, size_t words, const Sampling& s,
@@ -56,6 +54,13 @@ struct Dist {
     double prob(int id) const;
 };
 Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s);
+// After top_tokens applies penalties, read the full row only when the requested support exceeds its shortlist.
+Dist target_dist(Engine& e, int row, const std::vector<std::pair<float, int>>& top, const Sampling& s);
+int target_token(Engine& e, int row, const std::vector<std::pair<float, int>>& top, const Sampling& s, std::mt19937_64& rng);
+// Verify one lane against its draft distributions and write the tokens through the first rejection.
+int sample_window(Engine& e, int first, int count, const int* rows, int* out,
+                  const std::vector<std::vector<std::pair<float, int>>>& cand, const std::vector<Dist>& qs,
+                  const Sampling& s, std::mt19937_64& rng, Dist first_dist = {});
 int draw(const Dist& d, double u);
 // n-gram lookup drafts: the tokens after the latest earlier place of ctx's last 3 tokens, if the first of them is d1
 // (d1 < 0: whatever it is), as many as the match is long (the 3 tokens and how far before them the two places still

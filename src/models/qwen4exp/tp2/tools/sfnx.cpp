@@ -742,11 +742,12 @@ struct Server {
             return;
         }
         std::vector<int> lanes, xs;
-        bool sample = false;
+        bool sample = false, any_pen = false;
         for (int i : rows) {
             lanes.push_back(slots[(size_t) i].lane);
             xs.push_back(slots[(size_t) i].x);
             sample = sample || slots[(size_t) i].s.temperature > 0.f;
+            any_pen = any_pen || fnx::penalizes(slots[(size_t) i].s);
         }
         const std::vector<int> o = e.step(lanes, xs);
         for (int i : rows) ++slots[(size_t) i].rounds;
@@ -756,10 +757,8 @@ struct Server {
         if (any_grammar) grammar_logits = e.last_logits((int) rows.size());
         const int vocab = any_grammar ? (int) (grammar_logits.size() / rows.size()) : 0;
         std::vector<std::vector<std::pair<float, int>>> cand;
-        if (sample) {
+        if (sample || any_pen) {
             fnx::Engine::Penalties pen;
-            bool any_pen = false;
-            for (int i : rows) any_pen = any_pen || fnx::penalizes(slots[(size_t) i].s);
             if (any_pen)
                 for (int i : rows) {
                     const Slot& sl = slots[(size_t) i];
@@ -790,8 +789,8 @@ struct Server {
                     continue;
                 }
                 tok = gtok;
-            } else if (sl.s.temperature > 0.f) {
-                tok = fnx::sample_token(cand[r], sl.s, sl.rng);
+            } else if (sl.s.temperature > 0.f || fnx::penalizes(sl.s)) {
+                tok = fnx::target_token(e, (int) r, cand[r], sl.s, sl.rng);
             }
             say("BT " + std::to_string(i) + " " + std::to_string(tok));
             ++sl.produced;
@@ -1061,7 +1060,7 @@ struct Server {
         if (guard) {
             // The grammar draws from the row's full logits; its state is fed here and by every later window.
             std::vector<float> logits = e.last_logits(1);
-            if (r.s.temperature > 0.f && fnx::penalizes(r.s))
+            if (fnx::penalizes(r.s))
                 fnx::apply_penalties_host(logits, fnx::penalty_row(sl.recent, r.s));
             auto draw = [&](const uint32_t* mask, size_t words, int32_t& token) {
                 return fnx::grammar_draw(logits, mask, words, r.s, sl.rng, token);
@@ -1079,10 +1078,10 @@ struct Server {
                 return;
             }
             tok = gtok;
-        } else if (r.s.temperature > 0.f) {
+        } else if (r.s.temperature > 0.f || fnx::penalizes(r.s)) {
             fnx::Engine::Penalties pen;
             if (fnx::penalizes(r.s)) pen.rows.push_back(fnx::penalty_row(sl.recent, r.s));
-            tok = fnx::sample_token(e.top_tokens(1, pen)[0], r.s, sl.rng);
+            tok = fnx::target_token(e, 0, e.top_tokens(1, pen)[0], r.s, sl.rng);
         }
         say("T " + std::to_string(tok));
         st.generated = 1;

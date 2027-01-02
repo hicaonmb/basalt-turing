@@ -163,7 +163,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
         pen = pen || penalizes(L->s);
     }
     std::vector<std::vector<std::pair<float, int>>> cand;
-    if (sample) {
+    if (sample || pen) {
         // each row's penalties as the lane alone would apply them: its window, then its rows before this one
         Engine::Penalties P;
         if (pen)
@@ -215,13 +215,17 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
             }
             oi.assign(1, tok);
         } else {
+            if (L.s.temperature == 0.f && penalizes(L.s))
+                for (int j = 0; j < k; ++j) oi[j] = cand[b + j].front().second;
+            Dist shadow_dist;
             if (L.shadow >= 0) {   // no drafts this window: the draft layer's unverified first draft, scored as it would have stood
                 double stand;
                 if (L.s.temperature <= 0.f) {
                     stand = L.shadow == oi[0] ? 1.0 : 0.0;
                 } else {
-                    const Dist pd = make_dist(cand[(size_t) b], L.s);
-                    stand = L.shadow_q.ids.empty() ? pd.prob(L.shadow) : std::min(1.0, pd.prob(L.shadow) / L.shadow_q.prob(L.shadow));
+                    shadow_dist = target_dist(e_, b, cand[b], L.s);
+                    const double p = shadow_dist.prob(L.shadow);
+                    stand = L.shadow_q.ids.empty() ? p : std::min(1.0, p / L.shadow_q.prob(L.shadow));
                 }
                 L.tried[0] = L.tried[0] * DECAY + 1.0;
                 L.stood[0] = L.stood[0] * DECAY + stand;
@@ -231,35 +235,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
             if (L.s.temperature <= 0.f) {
                 while (a < k && rows[(size_t) (b + a)] == oi[(size_t) a - 1]) ++a;
             } else {
-                // speculative sampling as Session::generate: draft j + 1, drawn from q_j (fixed: all on it), stands with
-                // probability min(1, p_j / q_j); else row j's token is drawn from max(0, p_j - q_j) normalized and the lane's
-                // rows end there. All standing: one more from its last row
-                std::uniform_real_distribution<double> unif(0.0, 1.0);
-                for (a = 0; a < k; ++a) {
-                    Dist d = make_dist(cand[(size_t) (b + a)], L.s);
-                    if (a + 1 < k) {
-                        const int dr = rows[(size_t) (b + a + 1)];
-                        const Dist& q = L.qs[(size_t) a];
-                        const bool fixed = q.ids.empty();
-                        if (unif(L.rng) * (fixed ? 1.0 : q.prob(dr)) < d.prob(dr)) {
-                            oi[(size_t) a] = dr;
-                            continue;
-                        }
-                        const Dist p0 = d;
-                        double rest = 0.0;
-                        for (size_t m = 0; m < d.ids.size(); ++m) {
-                            const double qm = fixed ? (d.ids[m] == dr ? 1.0 : 0.0) : q.prob(d.ids[m]);
-                            d.p[m] = std::max(0.0, d.p[m] - qm);
-                            rest += d.p[m];
-                        }
-                        // p <= q everywhere means p == q, where a draft is never rejected but by rounding: draw from p
-                        if (rest > 1e-12) for (double& v : d.p) v /= rest;
-                        else d = p0;
-                    }
-                    oi[(size_t) a] = draw(d, unif(L.rng));
-                    ++a;
-                    break;
-                }
+                a = sample_window(e_, b, k, rows.data() + b, oi.data(), cand, L.qs, L.s, L.rng, std::move(shadow_dist));
             }
             if (!L.drafts.empty()) {   // draft position j was reached if every draft before it stood
                 std::vector<double>& tr = L.chain ? L.tried : L.lk_tried;
